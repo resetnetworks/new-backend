@@ -19,7 +19,10 @@ import { randomUUID } from "crypto";
 import { analyticsService } from "../modules/analytics/application/analytics.service.js";
 
 const PLATFORM_FEE_PERCENT = 0.15;
-export const DEFAULT_TRIAL_DAYS = parseInt(process.env.DEFAULT_TRIAL_PERIOD_DAYS, 10) || 1;
+export const DEFAULT_TRIAL_DAYS =
+  process.env.DEFAULT_TRIAL_PERIOD_DAYS !== undefined
+    ? parseInt(process.env.DEFAULT_TRIAL_PERIOD_DAYS, 10)
+    : 0;
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 export const initiateArtistSubscription = async (req, res) => {
@@ -772,6 +775,11 @@ export const cancelArtistSubscription = async (req, res) => {
         }
       );
       gatewayResponse = stripeSub;
+    }
+
+    else if (subscription.gateway === "wallet") {
+      // Wallet subscription is managed on-platform; no external gateway API call needed
+      gatewayResponse = { cancelled: true, platformManaged: true };
     }
 
     else {

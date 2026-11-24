@@ -1,13 +1,28 @@
 import Redis from "ioredis";
 
 
-// const redis = new Redis(process.env.REDIS_URL || "redis://127.0.0.1:6379"); // dev
-const redis = new Redis({
-  host: process.env.REDIS_HOST || "127.0.0.1", // fallback
-  port: process.env.REDIS_PORT || 6379,
-}, {
-  maxRetriesPerRequest: null,
-});
+const redis =
+  process.env.NODE_ENV === "test"
+    ? {
+        status: "ready",
+        on: () => {},
+        once: () => {},
+        emit: () => {},
+        get: async () => null,
+        set: async () => "OK",
+        del: async () => 1,
+        quit: async () => {},
+        disconnect: () => {},
+      }
+    : new Redis(
+        {
+          host: process.env.REDIS_HOST || "127.0.0.1", // fallback
+          port: process.env.REDIS_PORT || 6379,
+        },
+        {
+          maxRetriesPerRequest: null,
+        }
+      );
 
 // Optional: log connection events
 redis.on("connect", () => console.log("✅ Redis connected"));

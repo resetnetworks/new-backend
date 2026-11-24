@@ -64,12 +64,43 @@ const subscriptionSchema = new mongoose.Schema(
 
     gateway: {
       type: String,
-      enum: ["stripe", "razorpay", "paypal"],
+      enum: ["stripe", "razorpay", "paypal", "wallet"],
       required: true,
     },
 
+    paymentSource: {
+      type: String,
+      enum: ["gateway", "wallet"],
+      default: "gateway",
+      index: true,
+    },
+
+    fallbackGateway: {
+      type: String,
+      enum: ["stripe", "razorpay", "paypal", null],
+      default: null,
+    },
+
+    fallbackPaymentMethodId: {
+      type: String,
+      default: null,
+    },
+
+    lastRenewalAttemptAt: {
+      type: Date,
+    },
+
+    failedRenewalAttempts: {
+      type: Number,
+      default: 0,
+    },
+
+    nextRenewalAttemptAt: {
+      type: Date,
+    },
+
     externalSubscriptionId: {
-      type: String, // Stripe / Razorpay subscription ID
+      type: String, // Stripe / Razorpay / Platform Wallet subscription ID
       required: true,
       index: true,
     },

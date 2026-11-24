@@ -172,19 +172,21 @@ transaction.exchangeRateAt = new Date();
 await transaction.save({ session });
 
     // ----------------------------
-    // Credit artist earnings
+    // Credit artist earnings (for artist-related purchases only)
     // ----------------------------
-    await creditArtistEarnings({
-      artistId: transaction.artistId,
-      transactionId: transaction._id,
-      amount: transaction.artistShare,
-      currency: transaction.currency,
-      amountUSD: transaction.amountUSD,
-      source:
-        transaction.itemType === "artist-subscription"
-          ? "subscription"
-          : transaction.itemType,
-    });
+    if (transaction.itemType !== "wallet-recharge" && transaction.artistId) {
+      await creditArtistEarnings({
+        artistId: transaction.artistId,
+        transactionId: transaction._id,
+        amount: transaction.artistShare,
+        currency: transaction.currency,
+        amountUSD: transaction.amountUSD,
+        source:
+          transaction.itemType === "artist-subscription"
+            ? "subscription"
+            : transaction.itemType,
+      });
+    }
 
     await session.commitTransaction();
     return transaction;
@@ -406,6 +408,11 @@ export const updateUserAfterPurchase = async (transaction, paymentId) => {
       );
 
       console.log("✅ Subscription created/updated for artist:", transaction.artistId);
+      break;
+    }
+
+    case "wallet-recharge": {
+      // Wallet funding transactions update wallet balance via walletService
       break;
     }
 

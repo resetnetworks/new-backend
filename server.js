@@ -11,6 +11,7 @@ import gracefulShutdown from './middleware/gracefulShutdown.js';
 // Boot up background workers
 import "./modules/migration/workers/migration.worker.js";
 import "./modules/analytics/infrastructure/analytics.worker.js";
+import "./modules/wallet/workers/walletRenewal.worker.js";
 
 const port = process.env.PORT || 4000;
 let server;

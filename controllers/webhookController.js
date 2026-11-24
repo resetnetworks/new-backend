@@ -24,6 +24,7 @@ import {
   sendArtistSubscriptionSuccessNotification,
 } from "../modules/notification-service/notification.service.js";
 import { eventDispatcher, EVENT_TYPES, analyticsService } from "../modules/analytics/index.js";
+import { walletFundingService } from "../modules/wallet/services/walletFunding.service.js";
 
 const razorpay = new Razorpay({
   key_id: process.env.RAZORPAY_KEY_ID,
@@ -82,6 +83,16 @@ await WebhookEventLog.create({
 
         if (!transactionId) {
           console.warn("⚠️ Missing transactionId in metadata. Skipping.");
+          break;
+        }
+
+        if (metadata.itemType === "wallet-recharge") {
+          await walletFundingService.completeWalletFunding({
+            transactionId,
+            paymentId: data.id,
+            gateway: "stripe",
+          });
+          console.log("✅ Wallet recharge processed via Stripe:", data.id);
           break;
         }
 
@@ -299,6 +310,19 @@ export const razorpayWebhook = async (req, res) => {
       // One-time payment
       const { itemType: type, itemId, userId } = fullPayment.notes || {};
       if (type && itemId && userId) {
+        if (type === "wallet-recharge") {
+          const rechargeTxn = await Transaction.findOne({ razorpayOrderId });
+          if (rechargeTxn) {
+            await walletFundingService.completeWalletFunding({
+              transactionId: rechargeTxn._id,
+              paymentId,
+              gateway: "razorpay",
+            });
+            console.log("✅ Wallet recharge completed via Razorpay webhook:", paymentId);
+            return res.status(200).json({ status: "wallet recharge processed" });
+          }
+        }
+
         const transaction = await markTransactionPaid({
           gateway: "razorpay",
           paymentId,

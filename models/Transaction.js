@@ -10,7 +10,7 @@ const transactionSchema = new mongoose.Schema(
 
     itemType: {
       type: String,
-      enum: ["song", "album", "artist-subscription"],
+      enum: ["song", "album", "artist-subscription", "wallet-recharge"],
       required: true,
     },
 
@@ -26,8 +26,19 @@ const transactionSchema = new mongoose.Schema(
 
     gateway: {
       type: String,
-      enum: ["stripe", "razorpay", "paypal"],
+      enum: ["stripe", "razorpay", "paypal", "wallet"],
       required: true,
+    },
+
+    paymentSource: {
+      type: String,
+      enum: ["gateway", "wallet", "direct_gateway"],
+      default: "gateway",
+    },
+
+    walletLedgerId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "WalletLedger",
     },
 
     amount: { type: Number, required: true },

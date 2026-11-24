@@ -1,0 +1,199 @@
+import crypto from "crypto";
+import { Transaction } from "../../../models/Transaction.js";
+import { walletService } from "./wallet.service.js";
+import { createRazorpayOrder } from "../../../utils/razorpay.js";
+import { createStripePaymentIntent } from "../../../utils/stripe.js";
+import { getNextInvoiceNumber } from "../../../utils/invoiceNumber.js";
+import { BadRequestError, NotFoundError } from "../../../errors/index.js";
+
+export const walletFundingService = {
+  /**
+   * Initiates a wallet top-up order with the specified payment gateway.
+   */
+  async initiateFunding({ userId, amount, currency = "INR", gateway = "razorpay" }) {
+    if (!userId) throw new BadRequestError("User ID is required");
+
+    const parsedAmount = Math.round((Number(amount) + Number.EPSILON) * 100) / 100;
+    if (!parsedAmount || parsedAmount < 1) {
+      throw new BadRequestError("Recharge amount must be at least 1");
+    }
+
+    const selectedCurrency = (currency || "INR").toUpperCase();
+    const selectedGateway = (gateway || "razorpay").toLowerCase();
+
+    if (!["razorpay", "stripe", "paypal"].includes(selectedGateway)) {
+      throw new BadRequestError(`Unsupported payment gateway: ${gateway}`);
+    }
+
+    const wallet = await walletService.getWallet(userId);
+
+    // 1. Create a pending Transaction record
+    const transaction = await Transaction.create({
+      userId,
+      itemType: "wallet-recharge",
+      itemId: wallet._id,
+      amount: parsedAmount,
+      currency: selectedCurrency,
+      gateway: selectedGateway,
+      status: "pending",
+      platformFee: 0,
+      artistShare: 0,
+      paymentSource: "gateway",
+      metadata: {
+        walletId: wallet._id.toString(),
+      },
+    });
+
+    // 2. Gateway-specific order creation
+    if (selectedGateway === "razorpay") {
+      const razorpayOrder = await createRazorpayOrder(
+        parsedAmount,
+        userId.toString(),
+        "wallet-recharge",
+        wallet._id.toString(),
+        { transactionId: transaction._id.toString() },
+        selectedCurrency
+      );
+
+      transaction.razorpayOrderId = razorpayOrder.id;
+      await transaction.save();
+
+      return {
+        success: true,
+        gateway: "razorpay",
+        transactionId: transaction._id,
+        order: razorpayOrder,
+      };
+    }
+
+    if (selectedGateway === "stripe") {
+      const paymentIntent = await createStripePaymentIntent(
+        parsedAmount,
+        userId.toString(),
+        {
+          itemType: "wallet-recharge",
+          itemId: wallet._id.toString(),
+          transactionId: transaction._id.toString(),
+        }
+      );
+
+      transaction.paymentIntentId = paymentIntent.id;
+      await transaction.save();
+
+      return {
+        success: true,
+        gateway: "stripe",
+        transactionId: transaction._id,
+        clientSecret: paymentIntent.client_secret,
+        paymentIntentId: paymentIntent.id,
+      };
+    }
+
+    throw new BadRequestError(`Gateway ${selectedGateway} not fully configured for wallet top-up`);
+  },
+
+  /**
+   * Confirms payment and credits the user's wallet.
+   * Completely idempotent.
+   */
+  async completeWalletFunding({ transactionId, paymentId, gateway = "razorpay" }) {
+    if (!transactionId) {
+      throw new BadRequestError("Transaction ID is required to complete funding");
+    }
+
+    const transaction = await Transaction.findById(transactionId);
+    if (!transaction) {
+      throw new NotFoundError("Transaction not found");
+    }
+
+    if (transaction.itemType !== "wallet-recharge") {
+      throw new BadRequestError("Transaction is not a wallet recharge");
+    }
+
+    // Idempotency: if already paid, return existing state
+    if (transaction.status === "paid") {
+      const wallet = await walletService.getWallet(transaction.userId);
+      return {
+        success: true,
+        alreadyProcessed: true,
+        transaction,
+        wallet,
+      };
+    }
+
+    // Assign sequence invoice number for the deposit
+    const invoiceNumber = await getNextInvoiceNumber();
+
+    // Atomically credit the wallet with full ledger tracking
+    const creditResult = await walletService.creditWallet({
+      userId: transaction.userId,
+      amount: transaction.amount,
+      currency: transaction.currency || "INR",
+      purpose: "wallet_funding",
+      referenceId: transaction._id.toString(),
+      idempotencyKey: `topup_${gateway}_${paymentId || transaction._id.toString()}`,
+      description: `Wallet top-up via ${gateway.toUpperCase()}`,
+      metadata: {
+        transactionId: transaction._id.toString(),
+        gateway,
+        paymentId,
+      },
+    });
+
+    transaction.status = "paid";
+    transaction.invoiceNumber = invoiceNumber;
+    transaction.paidAt = new Date();
+    transaction.walletLedgerId = creditResult.ledger?._id;
+
+    if (paymentId) {
+      if (gateway === "stripe") transaction.paymentIntentId = paymentId;
+      if (gateway === "razorpay") transaction.paymentId = paymentId;
+    }
+
+    await transaction.save();
+
+    return {
+      success: true,
+      alreadyProcessed: false,
+      transaction,
+      wallet: creditResult.wallet,
+      ledger: creditResult.ledger,
+    };
+  },
+
+  /**
+   * Cryptographically verifies Razorpay payment signature before crediting wallet.
+   */
+  async verifyRazorpayTopup({ userId, razorpayOrderId, razorpayPaymentId, razorpaySignature }) {
+    if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+      throw new BadRequestError("Missing required Razorpay verification parameters");
+    }
+
+    const secret = process.env.RAZORPAY_KEY_SECRET || "rzp_secret_placeholder";
+    const body = `${razorpayOrderId}|${razorpayPaymentId}`;
+    const expectedSignature = crypto
+      .createHmac("sha256", secret)
+      .update(body)
+      .digest("hex");
+
+    if (expectedSignature !== razorpaySignature) {
+      throw new BadRequestError("Invalid Razorpay payment signature verification failed");
+    }
+
+    const transaction = await Transaction.findOne({
+      razorpayOrderId,
+      userId,
+      itemType: "wallet-recharge",
+    });
+
+    if (!transaction) {
+      throw new NotFoundError("Matching recharge transaction not found");
+    }
+
+    return await this.completeWalletFunding({
+      transactionId: transaction._id,
+      paymentId: razorpayPaymentId,
+      gateway: "razorpay",
+    });
+  },
+};

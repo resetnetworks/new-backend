@@ -16,6 +16,7 @@ import {
 } from "../../notification-service/notification.service.js";
 
 import { eventDispatcher, EVENT_TYPES, analyticsService } from "../../analytics/index.js";
+import { walletFundingService } from "../../wallet/services/walletFunding.service.js";
 
 const PLATFORM_FEE_PERCENT = 0.15;
 
@@ -63,6 +64,16 @@ export const handleStripeWebhook = async (req, res) => {
 
           const transactionId = session.metadata.transactionId;
           const paymentIntentId = session.payment_intent;
+
+          if (session.metadata?.itemType === "wallet-recharge") {
+            await walletFundingService.completeWalletFunding({
+              transactionId,
+              paymentId: paymentIntentId,
+              gateway: "stripe",
+            });
+            console.log("✅ Wallet recharge completed via Stripe Checkout:", session.id);
+            break;
+          }
           // console.log("👉 👉 👉 👉 session data, :", session);
           // console.log("👉 👉 👉 👉 session paymentIntent :", paymentIntentId);
 
