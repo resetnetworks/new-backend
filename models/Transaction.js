@@ -107,6 +107,8 @@ const transactionSchema = new mongoose.Schema(
 
     paymentIntentId: String,      // Stripe
     razorpayOrderId: String,      // Razorpay
+    paymentId: String,            // Razorpay payment ID (pay_xxx)
+    razorpayInvoiceId: String,    // Razorpay invoice ID (inv_xxx)
     stripeSubscriptionId: String, // Stripe recurring
     paypalOrderId: String,
 
@@ -168,6 +170,8 @@ transactionSchema.index({ itemType: 1, itemId: 1 });
 // 🔹 Webhook idempotency & fast gateway lookups
 transactionSchema.index({ paymentIntentId: 1 }, { sparse: true });
 transactionSchema.index({ razorpayOrderId: 1 }, { sparse: true });
+transactionSchema.index({ paymentId: 1 }, { sparse: true });
+transactionSchema.index({ razorpayInvoiceId: 1 }, { sparse: true });
 transactionSchema.index({ paypalOrderId: 1 }, { sparse: true });
 transactionSchema.index({ stripeSubscriptionId: 1 }, { sparse: true });
 
@@ -180,7 +184,6 @@ transactionSchema.index({ invoiceNumber: 1 }, { sparse: true });
 transactionSchema.index({ stripeSessionId: 1 }, { sparse: true });
 transactionSchema.index({ stripeInvoiceId: 1 }, { sparse: true });
 
-export const Transaction = mongoose.model(
-  "Transaction",
-  transactionSchema
-);
+export const Transaction =
+  mongoose.models.Transaction ||
+  mongoose.model("Transaction", transactionSchema);

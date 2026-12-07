@@ -3,13 +3,7 @@ import { transactionRepository } from "../repositories/transaction.js";
 import { subscriptionRepository } from "../repositories/subscription.js";
 import { userRepository } from "../repositories/user.js";
 import { sendInvoiceEmail } from "../utils/email.js";
-import Razorpay from "razorpay";
-
-
-const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID,
-  key_secret: process.env.RAZORPAY_KEY_SECRET,
-});
+import { razorpay } from "../utils/razorpay.js";
 
 const handlePaymentCaptured = async (paymentEntity, eventData) => {
   const paymentId = paymentEntity.id;
