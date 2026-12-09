@@ -2,7 +2,7 @@ import crypto from "crypto";
 import { Transaction } from "../../../models/Transaction.js";
 import { walletService } from "./wallet.service.js";
 import { createRazorpayOrder } from "../../../utils/razorpay.js";
-import { createStripePaymentIntent } from "../../../utils/stripe.js";
+import { createStripePaymentIntent, stripe } from "../../../utils/stripe.js";
 import { getNextInvoiceNumber } from "../../../utils/invoiceNumber.js";
 import { BadRequestError, NotFoundError } from "../../../errors/index.js";
 
@@ -74,7 +74,8 @@ export const walletFundingService = {
           itemType: "wallet-recharge",
           itemId: wallet._id.toString(),
           transactionId: transaction._id.toString(),
-        }
+        },
+        selectedCurrency.toLowerCase()
       );
 
       transaction.paymentIntentId = paymentIntent.id;
@@ -86,6 +87,8 @@ export const walletFundingService = {
         transactionId: transaction._id,
         clientSecret: paymentIntent.client_secret,
         paymentIntentId: paymentIntent.id,
+        amount: parsedAmount,
+        currency: selectedCurrency,
       };
     }
 
@@ -194,6 +197,68 @@ export const walletFundingService = {
       transactionId: transaction._id,
       paymentId: razorpayPaymentId,
       gateway: "razorpay",
+    });
+  },
+
+  /**
+   * Verifies a Stripe PaymentIntent directly with Stripe API before crediting wallet.
+   * Mirrors verifyRazorpayTopup so local/instant confirmation works without waiting for webhooks.
+   */
+  async verifyStripeTopup({ userId, paymentIntentId, transactionId = null }) {
+    if (!paymentIntentId) {
+      throw new BadRequestError("Missing required Stripe paymentIntentId");
+    }
+
+    const paymentIntent = await stripe.paymentIntents.retrieve(paymentIntentId);
+    if (!paymentIntent || paymentIntent.status !== "succeeded") {
+      throw new BadRequestError(
+        `Stripe payment has not succeeded (status: ${paymentIntent?.status || "unknown"})`
+      );
+    }
+
+    if (
+      paymentIntent.metadata?.userId &&
+      paymentIntent.metadata.userId !== userId.toString()
+    ) {
+      throw new BadRequestError("Stripe payment does not belong to the authenticated user");
+    }
+
+    if (
+      paymentIntent.metadata?.itemType &&
+      paymentIntent.metadata.itemType !== "wallet-recharge"
+    ) {
+      throw new BadRequestError("Stripe payment is not a wallet recharge");
+    }
+
+    const query = {
+      paymentIntentId,
+      userId,
+      itemType: "wallet-recharge",
+    };
+    if (transactionId) {
+      query._id = transactionId;
+    }
+
+    const transaction = await Transaction.findOne(query);
+    if (!transaction) {
+      throw new NotFoundError("Matching Stripe recharge transaction not found");
+    }
+
+    const expectedCurrency = (transaction.currency || "INR").toLowerCase();
+    const zeroDecimalCurrencies = ["jpy", "krw", "vnd", "huf"];
+    const expectedMinorAmount = zeroDecimalCurrencies.includes(expectedCurrency)
+      ? Math.round(Number(transaction.amount))
+      : Math.round(Number(transaction.amount) * 100);
+    const paidMinorAmount = paymentIntent.amount_received ?? paymentIntent.amount;
+
+    if (paidMinorAmount !== undefined && paidMinorAmount < expectedMinorAmount) {
+      throw new BadRequestError("Stripe paid amount is less than the recharge amount");
+    }
+
+    return await this.completeWalletFunding({
+      transactionId: transaction._id,
+      paymentId: paymentIntentId,
+      gateway: "stripe",
     });
   },
 };

@@ -6,6 +6,7 @@ import { walletService } from "../../modules/wallet/services/wallet.service.js";
 import { Transaction } from "../../models/Transaction.js";
 import { Counter } from "../../models/Counter.js";
 import { razorpay } from "../../utils/razorpay.js";
+import { stripe } from "../../utils/stripe.js";
 
 describe("Wallet Funding (Phase 3) - Top-up Initiation & Payment Verification", () => {
   const mockUserId = new mongoose.Types.ObjectId().toString();
@@ -207,5 +208,108 @@ describe("Wallet Funding (Phase 3) - Top-up Initiation & Payment Verification", 
         razorpaySignature: "invalid_tampered_signature",
       })
     ).rejects.toThrow("Invalid Razorpay payment signature verification failed");
+  });
+
+  test("7. initiateFunding with gateway=stripe creates pending Transaction and PaymentIntent", async () => {
+    jest.spyOn(walletService, "getWallet").mockResolvedValue({
+      _id: mockWalletId,
+      userId: mockUserId,
+      balance: 100,
+    });
+
+    const mockSavedTxn = {
+      _id: mockTransactionId,
+      userId: mockUserId,
+      itemType: "wallet-recharge",
+      itemId: mockWalletId,
+      amount: 500,
+      currency: "INR",
+      gateway: "stripe",
+      status: "pending",
+      save: jest.fn().mockResolvedValue(true),
+    };
+
+    jest.spyOn(Transaction, "create").mockResolvedValue(mockSavedTxn);
+    jest.spyOn(stripe.paymentIntents, "create").mockResolvedValue({
+      id: "pi_stripe_mock_123",
+      client_secret: "pi_stripe_mock_123_secret_abc",
+    });
+
+    const result = await walletFundingService.initiateFunding({
+      userId: mockUserId,
+      amount: 500,
+      currency: "INR",
+      gateway: "stripe",
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.gateway).toBe("stripe");
+    expect(result.transactionId).toBe(mockTransactionId);
+    expect(result.paymentIntentId).toBe("pi_stripe_mock_123");
+    expect(result.clientSecret).toBe("pi_stripe_mock_123_secret_abc");
+    expect(mockSavedTxn.paymentIntentId).toBe("pi_stripe_mock_123");
+    expect(stripe.paymentIntents.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        amount: 50000,
+        currency: "inr",
+      })
+    );
+  });
+
+  test("8. verifyStripeTopup retrieves succeeded PaymentIntent and credits wallet", async () => {
+    const mockTxn = {
+      _id: mockTransactionId,
+      userId: mockUserId,
+      itemType: "wallet-recharge",
+      paymentIntentId: "pi_stripe_verify_1",
+      status: "pending",
+      amount: 500,
+      currency: "INR",
+      save: jest.fn().mockResolvedValue(true),
+    };
+
+    jest.spyOn(stripe.paymentIntents, "retrieve").mockResolvedValue({
+      id: "pi_stripe_verify_1",
+      status: "succeeded",
+      amount: 50000,
+      amount_received: 50000,
+      metadata: {
+        userId: mockUserId,
+        itemType: "wallet-recharge",
+      },
+    });
+    jest.spyOn(Transaction, "findOne").mockResolvedValue(mockTxn);
+    jest.spyOn(Counter, "findOneAndUpdate").mockResolvedValue({ seq: 44 });
+    jest.spyOn(walletService, "creditWallet").mockResolvedValue({
+      success: true,
+      alreadyProcessed: false,
+      wallet: { _id: mockWalletId, balance: 600, currency: "INR" },
+      ledger: { _id: new mongoose.Types.ObjectId().toString(), amount: 500 },
+    });
+
+    const result = await walletFundingService.verifyStripeTopup({
+      userId: mockUserId,
+      paymentIntentId: "pi_stripe_verify_1",
+      transactionId: mockTransactionId,
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.wallet.balance).toBe(600);
+    expect(mockTxn.status).toBe("paid");
+    expect(mockTxn.paymentIntentId).toBe("pi_stripe_verify_1");
+  });
+
+  test("9. verifyStripeTopup rejects incomplete or mismatched PaymentIntents", async () => {
+    jest.spyOn(stripe.paymentIntents, "retrieve").mockResolvedValue({
+      id: "pi_incomplete_1",
+      status: "requires_payment_method",
+    });
+
+    await expect(
+      walletFundingService.verifyStripeTopup({
+        userId: mockUserId,
+        paymentIntentId: "pi_incomplete_1",
+      })
+    ).rejects.toThrow("Stripe payment has not succeeded");
   });
 });

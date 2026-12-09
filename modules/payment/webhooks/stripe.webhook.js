@@ -270,6 +270,24 @@ export const handleStripeWebhook = async (req, res) => {
       }
 
       // ===================================================
+      // ✅ DIRECT PAYMENT INTENT SUCCEEDED (Wallet Top-Up)
+      // ===================================================
+      case "payment_intent.succeeded": {
+        const paymentIntent = event.data.object;
+        const metadata = paymentIntent.metadata || {};
+
+        if (metadata.itemType === "wallet-recharge" && metadata.transactionId) {
+          await walletFundingService.completeWalletFunding({
+            transactionId: metadata.transactionId,
+            paymentId: paymentIntent.id,
+            gateway: "stripe",
+          });
+          console.log("✅ Wallet recharge completed via Stripe PaymentIntent:", paymentIntent.id);
+        }
+        break;
+      }
+
+      // ===================================================
       // 🔁 RECURRING SUBSCRIPTION RENEWAL SUCCESS
       // ===================================================
       case "invoice.payment_succeeded": {

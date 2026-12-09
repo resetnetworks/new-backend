@@ -96,3 +96,32 @@ export const verifyRazorpayTopup = async (req, res) => {
     },
   });
 };
+
+/**
+ * Verify Stripe PaymentIntent with Stripe API and credit wallet
+ * @route POST /api/v2/wallet/fund/stripe/verify
+ * @route POST /api/v2/wallet/topup/verify-stripe
+ */
+export const verifyStripeTopup = async (req, res) => {
+  const userId = req.user._id;
+  const { paymentIntentId, transactionId } = req.body;
+
+  const result = await walletFundingService.verifyStripeTopup({
+    userId,
+    paymentIntentId,
+    transactionId,
+  });
+
+  return res.status(StatusCodes.OK).json({
+    success: true,
+    message: "Wallet successfully credited",
+    newBalance: result.wallet.balance,
+    wallet: result.wallet,
+    data: {
+      balance: result.wallet.balance,
+      currency: result.wallet.currency,
+      transactionId: result.transaction._id,
+      ledgerId: result.ledger?._id,
+    },
+  });
+};
