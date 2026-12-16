@@ -115,7 +115,14 @@ export const walletSubscriptionService = {
     });
 
     const trialDaysEnv = process.env.DEFAULT_TRIAL_PERIOD_DAYS;
-    const trialDays = trialDaysEnv !== undefined ? parseInt(trialDaysEnv, 10) : 0;
+    const parsedTrialDays =
+      trialDaysEnv !== undefined && trialDaysEnv !== ""
+        ? parseInt(trialDaysEnv, 10)
+        : 14;
+    const trialDays =
+      Number.isFinite(parsedTrialDays) && parsedTrialDays >= 0
+        ? parsedTrialDays
+        : 14;
 
     // First time subscribing -> activate free trial only if trialDays > 0
     if (trialDays > 0 && !existingTrial && !isTrialRequested) {

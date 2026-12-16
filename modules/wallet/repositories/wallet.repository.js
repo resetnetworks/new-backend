@@ -1,82 +1,159 @@
 import { Wallet } from "../models/Wallet.js";
+import {
+  assertValidObjectId,
+  CURRENCY_CONFIG,
+  normalizeCurrency,
+  parseMonetaryAmount,
+} from "../domain/money.js";
 
 export const walletRepository = {
   async findByUserId(userId, session = null) {
+    assertValidObjectId(userId, "User ID");
     const query = Wallet.findOne({ userId });
     if (session) query.session(session);
     return await query;
   },
 
   async findById(walletId, session = null) {
+    assertValidObjectId(walletId, "Wallet ID");
     const query = Wallet.findById(walletId);
     if (session) query.session(session);
     return await query;
   },
 
+  /**
+   * Race-safe & transaction-safe wallet retrieval or creation.
+   * Uses atomic findOneAndUpdate ($setOnInsert) with duplicate-key recovery.
+   */
   async getOrCreateWallet(userId, currency = "INR", session = null) {
-    let wallet = await this.findByUserId(userId, session);
-    if (!wallet) {
-      const options = session ? { session } : {};
-      const created = await Wallet.create(
-        [
-          {
+    assertValidObjectId(userId, "User ID");
+    const normalizedCurrency = normalizeCurrency(currency);
+
+    const existing = await this.findByUserId(userId, session);
+    if (existing) {
+      return existing;
+    }
+
+    const options = {
+      upsert: true,
+      new: true,
+      setDefaultsOnInsert: true,
+      ...(session ? { session } : {}),
+    };
+
+    try {
+      return await Wallet.findOneAndUpdate(
+        { userId },
+        {
+          $setOnInsert: {
             userId,
-            currency: currency.toUpperCase(),
+            currency: normalizedCurrency,
             balance: 0,
+            balanceMinor: 0,
             status: "active",
+            version: 0,
           },
-        ],
+        },
         options
       );
-      wallet = created[0];
+    } catch (error) {
+      if (error?.code === 11000) {
+        // Inside an active transaction, duplicate-key aborts the snapshot; signal retry.
+        if (session && typeof session.inTransaction === "function" && session.inTransaction()) {
+          error.isTransientWalletCreationConflict = true;
+          throw error;
+        }
+        const concurrentWallet = await this.findByUserId(userId, session);
+        if (concurrentWallet) {
+          return concurrentWallet;
+        }
+      }
+      throw error;
     }
-    return wallet;
   },
 
   /**
-   * Atomic decrement with overdraft protection.
-   * Returns updated document, or null if insufficient balance or inactive wallet.
+   * Atomic decrement with overdraft protection and exact integer minor-unit math.
+   * Returns updated document, or null if insufficient balance, currency mismatch, or inactive wallet.
    */
-  async atomicDebit(walletId, amount, session = null) {
-    const options = { new: true, runValidators: true };
-    if (session) options.session = session;
+  async atomicDebit(walletId, amount, session = null, expectedCurrency = null) {
+    assertValidObjectId(walletId, "Wallet ID");
+    const currencyCode = expectedCurrency ? normalizeCurrency(expectedCurrency) : "INR";
+    const { minorUnits, scale } = parseMonetaryAmount(amount, currencyCode);
 
-    return await Wallet.findOneAndUpdate(
-      {
-        _id: walletId,
-        balance: { $gte: amount },
-        status: "active",
+    const currentMinorExpr = {
+      $ifNull: [
+        "$balanceMinor",
+        { $toLong: { $round: [{ $multiply: ["$balance", scale] }, 0] } },
+      ],
+    };
+
+    const filter = {
+      _id: walletId,
+      status: "active",
+      ...(expectedCurrency ? { currency: currencyCode } : {}),
+      $expr: {
+        $gte: [currentMinorExpr, minorUnits],
       },
+    };
+
+    const nextMinorExpr = { $subtract: [currentMinorExpr, minorUnits] };
+
+    const updatePipeline = [
       {
-        $inc: {
-          balance: -amount,
-          version: 1,
+        $set: {
+          balanceMinor: nextMinorExpr,
+          balance: { $divide: [nextMinorExpr, scale] },
+          version: { $add: [{ $ifNull: ["$version", 0] }, 1] },
+          updatedAt: "$$NOW",
         },
       },
-      options
-    );
+    ];
+
+    const options = { new: true };
+    if (session) options.session = session;
+
+    return await Wallet.findOneAndUpdate(filter, updatePipeline, options);
   },
 
   /**
-   * Atomic increment for wallet credits.
-   * Returns updated document, or null if wallet not found or inactive.
+   * Atomic increment for wallet credits using exact integer minor-unit arithmetic.
+   * Returns updated document, or null if wallet not found, currency mismatch, or inactive.
    */
-  async atomicCredit(walletId, amount, session = null) {
-    const options = { new: true, runValidators: true };
-    if (session) options.session = session;
+  async atomicCredit(walletId, amount, session = null, expectedCurrency = null) {
+    assertValidObjectId(walletId, "Wallet ID");
+    const currencyCode = expectedCurrency ? normalizeCurrency(expectedCurrency) : "INR";
+    const { minorUnits, scale } = parseMonetaryAmount(amount, currencyCode);
 
-    return await Wallet.findOneAndUpdate(
+    const currentMinorExpr = {
+      $ifNull: [
+        "$balanceMinor",
+        { $toLong: { $round: [{ $multiply: ["$balance", scale] }, 0] } },
+      ],
+    };
+
+    const filter = {
+      _id: walletId,
+      status: "active",
+      ...(expectedCurrency ? { currency: currencyCode } : {}),
+    };
+
+    const nextMinorExpr = { $add: [currentMinorExpr, minorUnits] };
+
+    const updatePipeline = [
       {
-        _id: walletId,
-        status: "active",
-      },
-      {
-        $inc: {
-          balance: amount,
-          version: 1,
+        $set: {
+          balanceMinor: nextMinorExpr,
+          balance: { $divide: [nextMinorExpr, scale] },
+          version: { $add: [{ $ifNull: ["$version", 0] }, 1] },
+          updatedAt: "$$NOW",
         },
       },
-      options
-    );
+    ];
+
+    const options = { new: true };
+    if (session) options.session = session;
+
+    return await Wallet.findOneAndUpdate(filter, updatePipeline, options);
   },
 };

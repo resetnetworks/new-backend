@@ -74,7 +74,7 @@ export const createSubscriptionCheckoutSession = async ({
   stripePriceId,
   customReturnUrl,
   isTrial = false,
-  trialDays = 1,
+  trialDays = 14,
   funnelId,
 }) => {
   const returnBaseUrl = customReturnUrl

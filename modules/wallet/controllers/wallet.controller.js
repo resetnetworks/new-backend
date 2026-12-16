@@ -1,13 +1,22 @@
 import { StatusCodes } from "http-status-codes";
 import { walletService } from "../services/wallet.service.js";
 import { walletFundingService } from "../services/walletFunding.service.js";
+import { UnauthenticatedError } from "../../../errors/index.js";
+
+const requireAuthenticatedUserId = (req) => {
+  const userId = req.user?._id;
+  if (!userId) {
+    throw new UnauthenticatedError("Authentication required");
+  }
+  return userId;
+};
 
 /**
  * Get current authenticated user's wallet balance
  * @route GET /api/v2/wallet/balance
  */
 export const getWalletBalance = async (req, res) => {
-  const userId = req.user._id;
+  const userId = requireAuthenticatedUserId(req);
   const wallet = await walletService.getWallet(userId);
 
   return res.status(StatusCodes.OK).json({
@@ -34,7 +43,7 @@ export const getWalletBalance = async (req, res) => {
  * @route GET /api/v2/wallet/transactions
  */
 export const getWalletTransactions = async (req, res) => {
-  const userId = req.user._id;
+  const userId = requireAuthenticatedUserId(req);
   const { page, limit } = req.query;
 
   const result = await walletService.getTransactionHistory(userId, { page, limit });
@@ -50,7 +59,7 @@ export const getWalletTransactions = async (req, res) => {
  * @route POST /api/v2/wallet/topup/initiate
  */
 export const initiateTopup = async (req, res) => {
-  const userId = req.user._id;
+  const userId = requireAuthenticatedUserId(req);
   const { amount, currency, gateway } = req.body;
 
   const result = await walletFundingService.initiateFunding({
@@ -73,7 +82,7 @@ export const initiateTopup = async (req, res) => {
  * @route POST /api/v2/wallet/topup/verify-razorpay
  */
 export const verifyRazorpayTopup = async (req, res) => {
-  const userId = req.user._id;
+  const userId = requireAuthenticatedUserId(req);
   const { razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body;
 
   const result = await walletFundingService.verifyRazorpayTopup({
@@ -103,7 +112,7 @@ export const verifyRazorpayTopup = async (req, res) => {
  * @route POST /api/v2/wallet/topup/verify-stripe
  */
 export const verifyStripeTopup = async (req, res) => {
-  const userId = req.user._id;
+  const userId = requireAuthenticatedUserId(req);
   const { paymentIntentId, transactionId } = req.body;
 
   const result = await walletFundingService.verifyStripeTopup({

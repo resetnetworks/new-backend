@@ -1,5 +1,14 @@
 import { StatusCodes } from "http-status-codes";
 import { walletSubscriptionService } from "../services/walletSubscription.service.js";
+import { UnauthenticatedError } from "../../../errors/index.js";
+
+const requireAuthenticatedUserId = (req) => {
+  const userId = req.user?._id;
+  if (!userId) {
+    throw new UnauthenticatedError("Authentication required");
+  }
+  return userId;
+};
 
 /**
  * Subscribe to an artist using available wallet balance
@@ -7,7 +16,7 @@ import { walletSubscriptionService } from "../services/walletSubscription.servic
  * @route POST /api/v2/wallet/subscribe/artist/:artistId
  */
 export const createWalletSubscription = async (req, res) => {
-  const userId = req.user._id;
+  const userId = requireAuthenticatedUserId(req);
   const { artistId } = req.params;
   const { cycle = "1m", currency = "INR", isTrial = false } = req.body;
 
@@ -51,7 +60,7 @@ export const createWalletSubscription = async (req, res) => {
  * @route GET /api/subscriptions/artist/:artistId/preference
  */
 export const getSubscriptionPreference = async (req, res) => {
-  const userId = req.user._id;
+  const userId = requireAuthenticatedUserId(req);
   const { artistId } = req.params;
 
   const { Subscription } = await import("../../../models/Subscription.js");
@@ -88,7 +97,7 @@ export const getSubscriptionPreference = async (req, res) => {
  * @route PUT /api/subscriptions/artist/:artistId/preference
  */
 export const updateSubscriptionPreference = async (req, res) => {
-  const userId = req.user._id;
+  const userId = requireAuthenticatedUserId(req);
   const { artistId } = req.params;
   const { paymentSource, fallbackGateway, fallbackPaymentMethodId } = req.body;
 

@@ -19,10 +19,12 @@ import { randomUUID } from "crypto";
 import { analyticsService } from "../modules/analytics/application/analytics.service.js";
 
 const PLATFORM_FEE_PERCENT = 0.15;
-export const DEFAULT_TRIAL_DAYS =
-  process.env.DEFAULT_TRIAL_PERIOD_DAYS !== undefined
-    ? parseInt(process.env.DEFAULT_TRIAL_PERIOD_DAYS, 10)
-    : 0;
+export const DEFAULT_TRIAL_DAYS = (() => {
+  const raw = process.env.DEFAULT_TRIAL_PERIOD_DAYS;
+  if (raw === undefined || raw === "") return 14;
+  const parsed = parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 14;
+})();
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 export const initiateArtistSubscription = async (req, res) => {

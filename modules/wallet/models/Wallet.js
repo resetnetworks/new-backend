@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { SUPPORTED_CURRENCY_CODES } from "../domain/money.js";
 
 const walletSchema = new mongoose.Schema(
   {
@@ -7,6 +8,7 @@ const walletSchema = new mongoose.Schema(
       ref: "User",
       required: true,
       unique: true,
+      immutable: true,
       index: true,
     },
 
@@ -15,6 +17,20 @@ const walletSchema = new mongoose.Schema(
       required: true,
       default: 0,
       min: [0, "Wallet balance cannot be negative"],
+      validate: {
+        validator: (v) => typeof v === "number" && Number.isFinite(v) && v >= 0,
+        message: "Wallet balance must be a finite non-negative number",
+      },
+    },
+
+    balanceMinor: {
+      type: Number,
+      default: 0,
+      min: [0, "Wallet minor balance cannot be negative"],
+      validate: {
+        validator: (v) => v === null || v === undefined || (Number.isSafeInteger(v) && v >= 0),
+        message: "Wallet minor balance must be a non-negative integer",
+      },
     },
 
     currency: {
@@ -22,7 +38,8 @@ const walletSchema = new mongoose.Schema(
       required: true,
       default: "INR",
       uppercase: true,
-      enum: ["INR", "USD", "EUR", "GBP"],
+      immutable: true,
+      enum: SUPPORTED_CURRENCY_CODES,
     },
 
     status: {
@@ -68,6 +85,7 @@ const walletSchema = new mongoose.Schema(
 );
 
 walletSchema.index({ userId: 1, status: 1 });
+walletSchema.index({ userId: 1, currency: 1 }, { unique: true });
 
 export const Wallet =
   mongoose.models.Wallet || mongoose.model("Wallet", walletSchema);

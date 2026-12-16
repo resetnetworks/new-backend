@@ -315,7 +315,15 @@ export const updateUserAfterPurchase = async (transaction, paymentId) => {
             subStatus = "trialing";
             isTrial = true;
             trialStartedAt = new Date(stripeSub.trial_start ? stripeSub.trial_start * 1000 : Date.now());
-            const trialDays = parseInt(process.env.DEFAULT_TRIAL_PERIOD_DAYS, 10) || 1;
+            const rawTrialDays = process.env.DEFAULT_TRIAL_PERIOD_DAYS;
+            const parsedTrialDays =
+              rawTrialDays !== undefined && rawTrialDays !== ""
+                ? parseInt(rawTrialDays, 10)
+                : 14;
+            const trialDays =
+              Number.isFinite(parsedTrialDays) && parsedTrialDays >= 0
+                ? parsedTrialDays
+                : 14;
             trialEndsAt = new Date(stripeSub.trial_end ? stripeSub.trial_end * 1000 : Date.now() + trialDays * 86400 * 1000);
             validUntil = trialEndsAt;
           } else if (!existingSub && stripeSub?.current_period_end) {

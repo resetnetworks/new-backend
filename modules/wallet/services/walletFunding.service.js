@@ -5,6 +5,7 @@ import { createRazorpayOrder } from "../../../utils/razorpay.js";
 import { createStripePaymentIntent, stripe } from "../../../utils/stripe.js";
 import { getNextInvoiceNumber } from "../../../utils/invoiceNumber.js";
 import { BadRequestError, NotFoundError } from "../../../errors/index.js";
+import { normalizeCurrency, parseMonetaryAmount } from "../domain/money.js";
 
 export const walletFundingService = {
   /**
@@ -13,12 +14,13 @@ export const walletFundingService = {
   async initiateFunding({ userId, amount, currency = "INR", gateway = "razorpay" }) {
     if (!userId) throw new BadRequestError("User ID is required");
 
-    const parsedAmount = Math.round((Number(amount) + Number.EPSILON) * 100) / 100;
-    if (!parsedAmount || parsedAmount < 1) {
+    const selectedCurrency = normalizeCurrency(currency, { defaultCurrency: "INR" });
+    const parsed = parseMonetaryAmount(amount, selectedCurrency, { allowZero: true });
+    if (parsed.majorAmount < 1) {
       throw new BadRequestError("Recharge amount must be at least 1");
     }
+    const parsedAmount = parsed.majorAmount;
 
-    const selectedCurrency = (currency || "INR").toUpperCase();
     const selectedGateway = (gateway || "razorpay").toLowerCase();
 
     if (!["razorpay", "stripe", "paypal"].includes(selectedGateway)) {
