@@ -2,6 +2,7 @@ import { Wallet } from "../models/Wallet.js";
 import {
   assertValidObjectId,
   CURRENCY_CONFIG,
+  DEFAULT_WALLET_CURRENCY,
   normalizeCurrency,
   parseMonetaryAmount,
 } from "../domain/money.js";
@@ -25,7 +26,7 @@ export const walletRepository = {
    * Race-safe & transaction-safe wallet retrieval or creation.
    * Uses atomic findOneAndUpdate ($setOnInsert) with duplicate-key recovery.
    */
-  async getOrCreateWallet(userId, currency = "INR", session = null) {
+  async getOrCreateWallet(userId, currency = DEFAULT_WALLET_CURRENCY, session = null) {
     assertValidObjectId(userId, "User ID");
     const normalizedCurrency = normalizeCurrency(currency);
 
@@ -78,7 +79,9 @@ export const walletRepository = {
    */
   async atomicDebit(walletId, amount, session = null, expectedCurrency = null) {
     assertValidObjectId(walletId, "Wallet ID");
-    const currencyCode = expectedCurrency ? normalizeCurrency(expectedCurrency) : "INR";
+    const currencyCode = expectedCurrency
+      ? normalizeCurrency(expectedCurrency)
+      : DEFAULT_WALLET_CURRENCY;
     const { minorUnits, scale } = parseMonetaryAmount(amount, currencyCode);
 
     const currentMinorExpr = {
@@ -122,7 +125,9 @@ export const walletRepository = {
    */
   async atomicCredit(walletId, amount, session = null, expectedCurrency = null) {
     assertValidObjectId(walletId, "Wallet ID");
-    const currencyCode = expectedCurrency ? normalizeCurrency(expectedCurrency) : "INR";
+    const currencyCode = expectedCurrency
+      ? normalizeCurrency(expectedCurrency)
+      : DEFAULT_WALLET_CURRENCY;
     const { minorUnits, scale } = parseMonetaryAmount(amount, currencyCode);
 
     const currentMinorExpr = {

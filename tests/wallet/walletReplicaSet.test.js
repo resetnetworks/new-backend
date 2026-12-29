@@ -85,7 +85,7 @@ describe("Wallet System - Real MongoDB Replica-Set Concurrency & Integrity Integ
     expect(String(wallet.userId)).toBe(String(userId));
     expect(wallet.balance).toBe(0);
     expect(wallet.balanceMinor).toBe(0);
-    expect(wallet.currency).toBe("INR");
+    expect(wallet.currency).toBe("USD");
     expect(wallet.status).toBe("active");
   });
 

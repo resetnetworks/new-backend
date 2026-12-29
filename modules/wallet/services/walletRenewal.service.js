@@ -5,6 +5,11 @@ import { walletService } from "./wallet.service.js";
 import { creditArtistEarnings } from "../../artist-payout/services/artistEarningService.js";
 import { getNextInvoiceNumber } from "../../../utils/invoiceNumber.js";
 import { EXCHANGE_RATES } from "../../../utils/priceInUSD.js";
+import {
+  convertWalletCurrencyAmount,
+  DEFAULT_WALLET_CURRENCY,
+  normalizeCurrency,
+} from "../domain/money.js";
 
 const PLATFORM_FEE_PERCENT = 0.15;
 const MAX_FAILED_ATTEMPTS = 3;
@@ -164,23 +169,33 @@ export const walletRenewalService = {
       }
 
       const amount = plan.basePrice?.amount || 0;
-      const currency = plan.basePrice?.currency || "INR";
+      const currency = plan.basePrice?.currency || DEFAULT_WALLET_CURRENCY;
 
       if (!amount || amount <= 0) {
         return { success: false, reason: "INVALID_PLAN_PRICE" };
       }
 
-      // Check User Wallet Balance
+      // Check User Wallet Balance (convert plan currency into wallet base currency when different)
       const wallet = await walletService.getWallet(subscription.userId);
+      const walletCurrency = normalizeCurrency(
+        wallet.currency || currency,
+        { defaultCurrency: DEFAULT_WALLET_CURRENCY }
+      );
+      const debitConversion = convertWalletCurrencyAmount({
+        amount,
+        fromCurrency: currency,
+        toCurrency: walletCurrency,
+      });
+      const debitAmount = debitConversion.amount;
 
       // ========================================================
       // CASE 1: SUFFICIENT WALLET BALANCE -> ATOMIC DEBIT & RENEW
       // ========================================================
-      if (wallet.balance >= amount) {
+      if (wallet.balance >= debitAmount) {
         const debitResult = await walletService.debitWallet({
           userId: subscription.userId,
-          amount,
-          currency,
+          amount: debitAmount,
+          currency: walletCurrency,
           purpose: "subscription_renewal",
           referenceId: subscription._id.toString(),
           idempotencyKey: renewalIdempotencyKey,
@@ -189,6 +204,9 @@ export const walletRenewalService = {
             subscriptionId: subscription._id.toString(),
             artistId: artist._id.toString(),
             cycle,
+            planAmount: amount,
+            planCurrency: currency,
+            fxRate: debitConversion.fxRate,
           },
         });
 

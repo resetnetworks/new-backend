@@ -6,6 +6,7 @@ import {
   assertNonEmptyString,
   assertValidObjectId,
   assertValidPurpose,
+  DEFAULT_WALLET_CURRENCY,
   minorToMajor,
   normalizeCurrency,
   parseMonetaryAmount,
@@ -240,10 +241,10 @@ export const walletService = {
   /**
    * Retrieves the wallet for a user, creating one atomically if it does not exist yet.
    */
-  async getWallet(userId, currency = "INR") {
+  async getWallet(userId, currency = DEFAULT_WALLET_CURRENCY) {
     assertValidObjectId(userId, "User ID");
     const normalizedCurrency = normalizeCurrency(currency);
-    if (currency !== "INR") {
+    if (normalizedCurrency !== DEFAULT_WALLET_CURRENCY) {
       return await walletRepository.getOrCreateWallet(userId, normalizedCurrency);
     }
     return await walletRepository.getOrCreateWallet(userId);
@@ -256,7 +257,7 @@ export const walletService = {
   async creditWallet({
     userId,
     amount,
-    currency = "INR",
+    currency = DEFAULT_WALLET_CURRENCY,
     purpose,
     referenceId,
     idempotencyKey,
@@ -393,7 +394,7 @@ export const walletService = {
   async debitWallet({
     userId,
     amount,
-    currency = "INR",
+    currency = DEFAULT_WALLET_CURRENCY,
     purpose,
     referenceId,
     idempotencyKey,

@@ -1,5 +1,5 @@
 import mongoose from "mongoose";
-import { SUPPORTED_CURRENCY_CODES } from "../domain/money.js";
+import { DEFAULT_WALLET_CURRENCY, SUPPORTED_CURRENCY_CODES } from "../domain/money.js";
 
 const walletSchema = new mongoose.Schema(
   {
@@ -36,7 +36,7 @@ const walletSchema = new mongoose.Schema(
     currency: {
       type: String,
       required: true,
-      default: "INR",
+      default: DEFAULT_WALLET_CURRENCY,
       uppercase: true,
       immutable: true,
       enum: SUPPORTED_CURRENCY_CODES,

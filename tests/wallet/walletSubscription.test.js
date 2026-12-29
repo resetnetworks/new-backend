@@ -208,4 +208,52 @@ describe("Wallet Subscriptions (Phase 4) - Subscription Activation & Debits", ()
       })
     ).rejects.toThrow("Subscription is already active or in trial for this artist");
   });
+
+  test("5. Paid wallet subscription converts INR plan amount into USD when wallet currency is USD", async () => {
+    jest.spyOn(Subscription, "findOne")
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ _id: new mongoose.Types.ObjectId(), isTrialUsed: true });
+
+    jest.spyOn(Artist, "findById").mockResolvedValue(mockArtist);
+    jest.spyOn(walletService, "getWallet").mockResolvedValue({
+      _id: mockWalletId,
+      balance: 20,
+      currency: "USD",
+    });
+
+    jest.spyOn(walletService, "debitWallet").mockResolvedValue({
+      success: true,
+      wallet: { _id: mockWalletId, balance: 17.89, currency: "USD" },
+      ledger: { _id: new mongoose.Types.ObjectId().toString(), amount: 2.11, currency: "USD" },
+    });
+    jest.spyOn(Counter, "findOneAndUpdate").mockResolvedValue({ seq: 101 });
+    jest.spyOn(Transaction, "create").mockResolvedValue({
+      _id: new mongoose.Types.ObjectId(),
+      status: "paid",
+    });
+    jest.spyOn(ArtistLedger, "create").mockResolvedValue([]);
+    jest.spyOn(ArtistBalance, "findOneAndUpdate").mockResolvedValue({});
+    jest.spyOn(ArtistLedger, "findOne").mockReturnValue({
+      session: jest.fn().mockResolvedValue(null),
+    });
+    jest.spyOn(Subscription, "findOneAndUpdate").mockResolvedValue({
+      _id: new mongoose.Types.ObjectId(),
+      status: "active",
+    });
+
+    const result = await walletSubscriptionService.subscribeWithWallet({
+      userId: mockUserId,
+      artistId: mockArtistId,
+      cycle: "1m",
+      currency: "INR",
+    });
+
+    expect(result.success).toBe(true);
+    expect(walletService.debitWallet).toHaveBeenCalledWith(
+      expect.objectContaining({
+        amount: 2.11,
+        currency: "USD",
+      })
+    );
+  });
 });

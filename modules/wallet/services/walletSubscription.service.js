@@ -7,6 +7,11 @@ import { creditArtistEarnings } from "../../artist-payout/services/artistEarning
 import { getNextInvoiceNumber } from "../../../utils/invoiceNumber.js";
 import { EXCHANGE_RATES } from "../../../utils/priceInUSD.js";
 import { BadRequestError, NotFoundError } from "../../../errors/index.js";
+import {
+  convertWalletCurrencyAmount,
+  DEFAULT_WALLET_CURRENCY,
+  normalizeCurrency,
+} from "../domain/money.js";
 
 const PLATFORM_FEE_PERCENT = 0.15;
 const CYCLE_DAYS_MAP = {
@@ -84,7 +89,7 @@ export const walletSubscriptionService = {
     userId,
     artistId,
     cycle = "1m",
-    currency = "INR",
+    currency = DEFAULT_WALLET_CURRENCY,
     isTrialRequested = false,
   }) {
     if (!userId) throw new BadRequestError("User ID is required");
@@ -212,17 +217,27 @@ export const walletSubscriptionService = {
       throw new BadRequestError(`Subscription pricing not configured for cycle ${cycle}`);
     }
 
-    // 4. Pre-check wallet balance (Strict Rule: No partial debit)
+    // 4. Pre-check wallet balance (Strict Rule: No partial debit; convert plan amount to wallet currency when needed)
     const wallet = await walletService.getWallet(userId);
+    const walletCurrency = normalizeCurrency(
+      wallet.currency || selectedCurrency,
+      { defaultCurrency: DEFAULT_WALLET_CURRENCY }
+    );
+    const debitConversion = convertWalletCurrencyAmount({
+      amount,
+      fromCurrency: selectedCurrency,
+      toCurrency: walletCurrency,
+    });
+    const debitAmount = debitConversion.amount;
 
-    if (wallet.balance < amount) {
+    if (wallet.balance < debitAmount) {
       return {
         success: false,
         reason: "INSUFFICIENT_WALLET_BALANCE",
-        message: `Insufficient wallet balance. Available: ${wallet.balance} ${wallet.currency}, Required: ${amount} ${selectedCurrency}`,
+        message: `Insufficient wallet balance. Available: ${wallet.balance} ${walletCurrency}, Required: ${debitAmount} ${walletCurrency}`,
         availableBalance: wallet.balance,
-        requiredAmount: amount,
-        currency: selectedCurrency,
+        requiredAmount: debitAmount,
+        currency: walletCurrency,
       };
     }
 
@@ -232,8 +247,8 @@ export const walletSubscriptionService = {
 
     const debitResult = await walletService.debitWallet({
       userId,
-      amount,
-      currency: selectedCurrency,
+      amount: debitAmount,
+      currency: walletCurrency,
       purpose: "artist_subscription",
       referenceId: artistId.toString(),
       idempotencyKey: debitIdempotencyKey,
@@ -242,6 +257,9 @@ export const walletSubscriptionService = {
         artistId: artistId.toString(),
         cycle,
         externalSubscriptionId: platformSubId,
+        planAmount: amount,
+        planCurrency: selectedCurrency,
+        fxRate: debitConversion.fxRate,
       },
     });
 
@@ -251,7 +269,7 @@ export const walletSubscriptionService = {
         reason: debitResult.reason,
         message: debitResult.message,
         availableBalance: debitResult.available,
-        requiredAmount: amount,
+        requiredAmount: debitAmount,
       };
     }
 

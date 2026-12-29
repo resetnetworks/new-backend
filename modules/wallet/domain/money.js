@@ -1,13 +1,16 @@
 import mongoose from "mongoose";
 import { BadRequestError } from "../../../errors/index.js";
+import { EXCHANGE_RATES } from "../../../utils/priceInUSD.js";
 
 /**
  * ISO 4217 supported wallet currencies and integer minor-unit scales.
- * INR, USD, EUR, GBP all use 2 fractional decimal places (100 minor units = 1 major unit).
+ * USD, INR, EUR, GBP all use 2 fractional decimal places (100 minor units = 1 major unit).
  */
+export const DEFAULT_WALLET_CURRENCY = "USD";
+
 export const CURRENCY_CONFIG = Object.freeze({
-  INR: { code: "INR", decimals: 2, scale: 100, maxMinorAmount: 1000000 * 100 },
   USD: { code: "USD", decimals: 2, scale: 100, maxMinorAmount: 100000 * 100 },
+  INR: { code: "INR", decimals: 2, scale: 100, maxMinorAmount: 1000000 * 100 },
   EUR: { code: "EUR", decimals: 2, scale: 100, maxMinorAmount: 100000 * 100 },
   GBP: { code: "GBP", decimals: 2, scale: 100, maxMinorAmount: 100000 * 100 },
 });
@@ -51,7 +54,11 @@ export function normalizeCurrency(currency, { defaultCurrency = null } = {}) {
  * Converts a major-unit monetary value (e.g. 199.50 INR) into exact integer minor units (19950 paise)
  * without using floating-point multiplication/rounding on arbitrary floats.
  */
-export function parseMonetaryAmount(amount, currency = "INR", { allowZero = false } = {}) {
+export function parseMonetaryAmount(
+  amount,
+  currency = DEFAULT_WALLET_CURRENCY,
+  { allowZero = false } = {}
+) {
   const code = normalizeCurrency(currency);
   const { decimals, scale, maxMinorAmount } = CURRENCY_CONFIG[code];
 
@@ -116,13 +123,76 @@ export function parseMonetaryAmount(amount, currency = "INR", { allowZero = fals
 /**
  * Converts exact integer minor units into canonical major-unit number.
  */
-export function minorToMajor(minorUnits, currency = "INR") {
+export function minorToMajor(minorUnits, currency = DEFAULT_WALLET_CURRENCY) {
   const code = normalizeCurrency(currency);
   const { decimals, scale } = CURRENCY_CONFIG[code];
   if (!Number.isSafeInteger(minorUnits)) {
     throw new BadRequestError("Minor unit balance must be a safe integer");
   }
   return Number((minorUnits / scale).toFixed(decimals));
+}
+
+/**
+ * Converts a monetary amount from any supported checkout currency into the target wallet currency
+ * using static USD-pivoted exchange rates and exact minor-unit rounding.
+ */
+export function convertWalletCurrencyAmount({
+  amount,
+  fromCurrency,
+  toCurrency = DEFAULT_WALLET_CURRENCY,
+  exchangeRates = EXCHANGE_RATES,
+}) {
+  const sourceCurrency = normalizeCurrency(fromCurrency);
+  const targetCurrency = normalizeCurrency(toCurrency);
+  const parsedSource = parseMonetaryAmount(amount, sourceCurrency);
+
+  if (sourceCurrency === targetCurrency) {
+    return {
+      amount: parsedSource.majorAmount,
+      minorUnits: parsedSource.minorUnits,
+      currency: targetCurrency,
+      originalAmount: parsedSource.majorAmount,
+      originalCurrency: sourceCurrency,
+      fxRate: 1,
+    };
+  }
+
+  const fromRate = Number(exchangeRates?.[sourceCurrency]);
+  const toRate = Number(exchangeRates?.[targetCurrency]);
+
+  if (!Number.isFinite(fromRate) || fromRate <= 0 || !Number.isFinite(toRate) || toRate <= 0) {
+    throw new BadRequestError(
+      `Exchange rate unavailable for ${sourceCurrency} to ${targetCurrency}`
+    );
+  }
+
+  const { scale, maxMinorAmount } = CURRENCY_CONFIG[targetCurrency];
+  const convertedMajorExact = (parsedSource.majorAmount * fromRate) / toRate;
+  const convertedMinor = Math.round(convertedMajorExact * scale);
+
+  if (!Number.isSafeInteger(convertedMinor) || convertedMinor < 1) {
+    throw new BadRequestError(
+      `Amount ${parsedSource.majorAmount} ${sourceCurrency} is too small to convert into ${targetCurrency}`
+    );
+  }
+
+  if (convertedMinor > maxMinorAmount) {
+    throw new BadRequestError(
+      `Converted amount exceeds maximum single-transaction limit of ${maxMinorAmount / scale} ${targetCurrency}`
+    );
+  }
+
+  const convertedMajor = minorToMajor(convertedMinor, targetCurrency);
+  const effectiveFxRate = Number((fromRate / toRate).toFixed(6));
+
+  return {
+    amount: convertedMajor,
+    minorUnits: convertedMinor,
+    currency: targetCurrency,
+    originalAmount: parsedSource.majorAmount,
+    originalCurrency: sourceCurrency,
+    fxRate: effectiveFxRate,
+  };
 }
 
 /**

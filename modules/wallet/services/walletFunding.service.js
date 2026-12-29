@@ -1,20 +1,33 @@
 import crypto from "crypto";
+import mongoose from "mongoose";
 import { Transaction } from "../../../models/Transaction.js";
 import { walletService } from "./wallet.service.js";
 import { createRazorpayOrder } from "../../../utils/razorpay.js";
 import { createStripePaymentIntent, stripe } from "../../../utils/stripe.js";
 import { getNextInvoiceNumber } from "../../../utils/invoiceNumber.js";
 import { BadRequestError, NotFoundError } from "../../../errors/index.js";
-import { normalizeCurrency, parseMonetaryAmount } from "../domain/money.js";
+import {
+  convertWalletCurrencyAmount,
+  DEFAULT_WALLET_CURRENCY,
+  normalizeCurrency,
+  parseMonetaryAmount,
+} from "../domain/money.js";
 
 export const walletFundingService = {
   /**
    * Initiates a wallet top-up order with the specified payment gateway.
    */
-  async initiateFunding({ userId, amount, currency = "INR", gateway = "razorpay" }) {
+  async initiateFunding({
+    userId,
+    amount,
+    currency = DEFAULT_WALLET_CURRENCY,
+    gateway = "razorpay",
+  }) {
     if (!userId) throw new BadRequestError("User ID is required");
 
-    const selectedCurrency = normalizeCurrency(currency, { defaultCurrency: "INR" });
+    const selectedCurrency = normalizeCurrency(currency, {
+      defaultCurrency: DEFAULT_WALLET_CURRENCY,
+    });
     const parsed = parseMonetaryAmount(amount, selectedCurrency, { allowZero: true });
     if (parsed.majorAmount < 1) {
       throw new BadRequestError("Recharge amount must be at least 1");
@@ -28,6 +41,15 @@ export const walletFundingService = {
     }
 
     const wallet = await walletService.getWallet(userId);
+    const walletCurrency = normalizeCurrency(
+      wallet?.currency || DEFAULT_WALLET_CURRENCY,
+      { defaultCurrency: DEFAULT_WALLET_CURRENCY }
+    );
+    const conversion = convertWalletCurrencyAmount({
+      amount: parsedAmount,
+      fromCurrency: selectedCurrency,
+      toCurrency: walletCurrency,
+    });
 
     // 1. Create a pending Transaction record
     const transaction = await Transaction.create({
@@ -43,6 +65,11 @@ export const walletFundingService = {
       paymentSource: "gateway",
       metadata: {
         walletId: wallet._id.toString(),
+        walletCurrency,
+        creditedAmount: conversion.amount,
+        creditedCurrency: walletCurrency,
+        fxRate: conversion.fxRate,
+        fxSource: "static",
       },
     });
 
@@ -65,6 +92,11 @@ export const walletFundingService = {
         gateway: "razorpay",
         transactionId: transaction._id,
         order: razorpayOrder,
+        amount: parsedAmount,
+        currency: selectedCurrency,
+        walletCurrency,
+        creditedAmount: conversion.amount,
+        fxRate: conversion.fxRate,
       };
     }
 
@@ -91,6 +123,9 @@ export const walletFundingService = {
         paymentIntentId: paymentIntent.id,
         amount: parsedAmount,
         currency: selectedCurrency,
+        walletCurrency,
+        creditedAmount: conversion.amount,
+        fxRate: conversion.fxRate,
       };
     }
 
@@ -129,19 +164,48 @@ export const walletFundingService = {
     // Assign sequence invoice number for the deposit
     const invoiceNumber = await getNextInvoiceNumber();
 
+    // Resolve target wallet currency (supports cross-currency FX conversion into user's base wallet)
+    let targetCurrency = transaction.metadata?.walletCurrency;
+    if (!targetCurrency && mongoose.connection?.readyState === 1) {
+      const wallet = await walletService.getWallet(transaction.userId);
+      targetCurrency = wallet?.currency || DEFAULT_WALLET_CURRENCY;
+    }
+    const walletCurrency = normalizeCurrency(
+      targetCurrency || transaction.currency || DEFAULT_WALLET_CURRENCY,
+      { defaultCurrency: DEFAULT_WALLET_CURRENCY }
+    );
+    const paidCurrency = normalizeCurrency(transaction.currency || walletCurrency, {
+      defaultCurrency: walletCurrency,
+    });
+    const conversion = convertWalletCurrencyAmount({
+      amount: transaction.amount,
+      fromCurrency: paidCurrency,
+      toCurrency: walletCurrency,
+    });
+
+    const isCrossCurrency = paidCurrency !== walletCurrency;
+    const description = isCrossCurrency
+      ? `Wallet top-up via ${gateway.toUpperCase()} (${conversion.originalAmount} ${paidCurrency} to ${conversion.amount} ${walletCurrency})`
+      : `Wallet top-up via ${gateway.toUpperCase()}`;
+
     // Atomically credit the wallet with full ledger tracking
     const creditResult = await walletService.creditWallet({
       userId: transaction.userId,
-      amount: transaction.amount,
-      currency: transaction.currency || "INR",
+      amount: conversion.amount,
+      currency: walletCurrency,
       purpose: "wallet_funding",
       referenceId: transaction._id.toString(),
       idempotencyKey: `topup_${gateway}_${paymentId || transaction._id.toString()}`,
-      description: `Wallet top-up via ${gateway.toUpperCase()}`,
+      description,
       metadata: {
         transactionId: transaction._id.toString(),
         gateway,
         paymentId,
+        originalAmount: conversion.originalAmount,
+        originalCurrency: paidCurrency,
+        creditedAmount: conversion.amount,
+        creditedCurrency: walletCurrency,
+        fxRate: conversion.fxRate,
       },
     });
 
@@ -246,7 +310,7 @@ export const walletFundingService = {
       throw new NotFoundError("Matching Stripe recharge transaction not found");
     }
 
-    const expectedCurrency = (transaction.currency || "INR").toLowerCase();
+    const expectedCurrency = (transaction.currency || DEFAULT_WALLET_CURRENCY).toLowerCase();
     const zeroDecimalCurrencies = ["jpy", "krw", "vnd", "huf"];
     const expectedMinorAmount = zeroDecimalCurrencies.includes(expectedCurrency)
       ? Math.round(Number(transaction.amount))

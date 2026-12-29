@@ -30,7 +30,7 @@ describe("Wallet Foundation - Unit & Logic Integrity Tests", () => {
       _id: mockWalletId,
       userId: mockUserId,
       balance: 0,
-      currency: "INR",
+      currency: "USD",
       status: "active",
     };
 
@@ -39,7 +39,7 @@ describe("Wallet Foundation - Unit & Logic Integrity Tests", () => {
     const wallet = await walletService.getWallet(mockUserId);
     expect(wallet).toBeDefined();
     expect(wallet.balance).toBe(0);
-    expect(wallet.currency).toBe("INR");
+    expect(wallet.currency).toBe("USD");
     expect(walletRepository.getOrCreateWallet).toHaveBeenCalledWith(mockUserId);
   });
 

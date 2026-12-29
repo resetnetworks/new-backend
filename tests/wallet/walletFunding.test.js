@@ -312,4 +312,100 @@ describe("Wallet Funding (Phase 3) - Top-up Initiation & Payment Verification", 
       })
     ).rejects.toThrow("Stripe payment has not succeeded");
   });
+
+  test("10. initiateFunding in INR previews FX conversion into USD base wallet", async () => {
+    jest.spyOn(walletService, "getWallet").mockResolvedValue({
+      _id: mockWalletId,
+      userId: mockUserId,
+      balance: 5,
+      currency: "USD",
+    });
+
+    const mockSavedTxn = {
+      _id: mockTransactionId,
+      userId: mockUserId,
+      itemType: "wallet-recharge",
+      itemId: mockWalletId,
+      amount: 1000,
+      currency: "INR",
+      gateway: "razorpay",
+      status: "pending",
+      save: jest.fn().mockResolvedValue(true),
+    };
+
+    jest.spyOn(Transaction, "create").mockResolvedValue(mockSavedTxn);
+    jest.spyOn(razorpay.orders, "create").mockResolvedValue({
+      id: "order_rzp_fx_1",
+      amount: 100000,
+      currency: "INR",
+    });
+
+    const result = await walletFundingService.initiateFunding({
+      userId: mockUserId,
+      amount: 1000,
+      currency: "INR",
+      gateway: "razorpay",
+    });
+
+    expect(result.currency).toBe("INR");
+    expect(result.walletCurrency).toBe("USD");
+    expect(result.creditedAmount).toBe(10.61);
+    expect(result.fxRate).toBe(0.010607);
+    expect(Transaction.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        amount: 1000,
+        currency: "INR",
+        metadata: expect.objectContaining({
+          walletCurrency: "USD",
+          creditedAmount: 10.61,
+          creditedCurrency: "USD",
+        }),
+      })
+    );
+  });
+
+  test("11. completeWalletFunding converts paid INR transaction into USD credit for USD wallet", async () => {
+    const mockTxn = {
+      _id: mockTransactionId,
+      userId: mockUserId,
+      itemType: "wallet-recharge",
+      amount: 1000,
+      currency: "INR",
+      gateway: "stripe",
+      status: "pending",
+      metadata: {
+        walletCurrency: "USD",
+      },
+      save: jest.fn().mockResolvedValue(true),
+    };
+
+    jest.spyOn(Transaction, "findById").mockResolvedValue(mockTxn);
+    jest.spyOn(Counter, "findOneAndUpdate").mockResolvedValue({ seq: 45 });
+    jest.spyOn(walletService, "creditWallet").mockResolvedValue({
+      success: true,
+      alreadyProcessed: false,
+      wallet: { _id: mockWalletId, balance: 15.61, currency: "USD" },
+      ledger: { _id: new mongoose.Types.ObjectId().toString(), amount: 10.61, currency: "USD" },
+    });
+
+    const result = await walletFundingService.completeWalletFunding({
+      transactionId: mockTransactionId,
+      paymentId: "pi_fx_1",
+      gateway: "stripe",
+    });
+
+    expect(result.success).toBe(true);
+    expect(walletService.creditWallet).toHaveBeenCalledWith(
+      expect.objectContaining({
+        amount: 10.61,
+        currency: "USD",
+        metadata: expect.objectContaining({
+          originalAmount: 1000,
+          originalCurrency: "INR",
+          creditedAmount: 10.61,
+          creditedCurrency: "USD",
+        }),
+      })
+    );
+  });
 });

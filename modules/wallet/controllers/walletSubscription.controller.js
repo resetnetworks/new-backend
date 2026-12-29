@@ -1,5 +1,6 @@
 import { StatusCodes } from "http-status-codes";
 import { walletSubscriptionService } from "../services/walletSubscription.service.js";
+import { DEFAULT_WALLET_CURRENCY } from "../domain/money.js";
 import { UnauthenticatedError } from "../../../errors/index.js";
 
 const requireAuthenticatedUserId = (req) => {
@@ -18,7 +19,7 @@ const requireAuthenticatedUserId = (req) => {
 export const createWalletSubscription = async (req, res) => {
   const userId = requireAuthenticatedUserId(req);
   const { artistId } = req.params;
-  const { cycle = "1m", currency = "INR", isTrial = false } = req.body;
+  const { cycle = "1m", currency = DEFAULT_WALLET_CURRENCY, isTrial = false } = req.body;
 
   const result = await walletSubscriptionService.subscribeWithWallet({
     userId,
