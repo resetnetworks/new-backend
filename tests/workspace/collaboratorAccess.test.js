@@ -10,6 +10,7 @@ import { WorkspaceMember } from "../../modules/workspace/workspaceMember.model.j
 import { ArtistBalance } from "../../modules/artist-payout/models/ArtistBalance.js";
 import { ArtistLedger } from "../../modules/artist-payout/models/ArtistLedger.js";
 import { ArtistPayout } from "../../modules/artist-payout/models/ArtistPayout.js";
+import { analyticsService } from "../../modules/analytics/application/analytics.service.js";
 
 describe("Workspace Collaborator Access on Artist Dashboard Routes", () => {
   const ownerUserId = new mongoose.Types.ObjectId().toString();
@@ -107,6 +108,15 @@ describe("Workspace Collaborator Access on Artist Dashboard Routes", () => {
         }),
       }),
     });
+
+    jest.spyOn(analyticsService, "getArtistOverview").mockResolvedValue({
+      totalStreams: 120,
+      uniqueListeners: 45,
+    });
+
+    jest.spyOn(analyticsService, "getArtistTopSongs").mockResolvedValue([
+      { songId: "song-1", title: "Track 1", plays: 80 },
+    ]);
   });
 
   afterEach(() => {
@@ -168,5 +178,38 @@ describe("Workspace Collaborator Access on Artist Dashboard Routes", () => {
       .set("Authorization", `Bearer ${collaboratorToken}`);
 
     expect(res.status).toBe(403);
+  });
+
+  test("collaborator with viewAnalytics permission can access analytics overview and top-songs", async () => {
+    mockPermissions = { viewPayments: false, viewAnalytics: true };
+
+    const [overviewRes, topSongsRes] = await Promise.all([
+      request(app)
+        .get(`/api/v1/analytics/artist/overview?range=30d&artistId=${artistId}`)
+        .set("Authorization", `Bearer ${collaboratorToken}`)
+        .set("x-workspace-id", workspaceId),
+      request(app)
+        .get(`/api/v1/analytics/artist/top-songs?range=30d&limit=10&sortBy=plays&artistId=${artistId}`)
+        .set("Authorization", `Bearer ${collaboratorToken}`)
+        .set("x-workspace-id", workspaceId),
+    ]);
+
+    expect(overviewRes.status).toBe(200);
+    expect(overviewRes.body.success).toBe(true);
+
+    expect(topSongsRes.status).toBe(200);
+    expect(topSongsRes.body.success).toBe(true);
+  });
+
+  test("collaborator without viewAnalytics permission receives 403 on analytics overview", async () => {
+    mockPermissions = { viewPayments: false, viewAnalytics: false };
+
+    const res = await request(app)
+      .get(`/api/v1/analytics/artist/overview?range=30d&artistId=${artistId}`)
+      .set("Authorization", `Bearer ${collaboratorToken}`)
+      .set("x-workspace-id", workspaceId);
+
+    expect(res.status).toBe(403);
+    expect(res.body.message).toContain("Permission denied: viewAnalytics");
   });
 });
