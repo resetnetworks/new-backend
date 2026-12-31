@@ -70,6 +70,7 @@ router.get(
   "/songs/:songId/stats",
   authenticateUser,
   requireAuthenticatedUser,
+  injectWorkspaceContext("viewAnalytics"),
   authorizeRoles("artist", "admin"),
   analyticsController.getSongStats
 );
@@ -83,6 +84,7 @@ router.get(
   "/artists/:artistId/stats",
   authenticateUser,
   requireAuthenticatedUser,
+  injectWorkspaceContext("viewAnalytics"),
   authorizeRoles("artist", "admin"),
   analyticsController.getArtistStats
 );
@@ -99,6 +101,7 @@ router.get(
 router.get(
   "/artist/overview",
   authenticateUser,
+  injectWorkspaceContext("viewAnalytics"),
   authorizeRoles("artist", "admin"),
   analyticsController.getArtistOverview
 );
@@ -111,6 +114,7 @@ router.get(
 router.get(
   "/artist/timeseries",
   authenticateUser,
+  injectWorkspaceContext("viewAnalytics"),
   authorizeRoles("artist", "admin"),
   analyticsController.getArtistTimeseries
 );
@@ -123,6 +127,7 @@ router.get(
 router.get(
   "/artist/top-songs",
   authenticateUser,
+  injectWorkspaceContext("viewAnalytics"),
   authorizeRoles("artist", "admin"),
   analyticsController.getArtistTopSongs
 );
