@@ -81,7 +81,7 @@ export const getSubscriberCount = async (req, res) => {
 
   const activeSubs = await Subscription.find({
     artistId,
-    status: "active",
+    status: { $in: ["active", "trialing"] },
     validUntil: { $gt: new Date() },
   });
 

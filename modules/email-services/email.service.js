@@ -76,9 +76,9 @@ export const EmailService = {
   async sendEmailChange(payload) {
     const enrichedPayload = await sendEmailJob({
       jobType: EMAIL_JOBS.EMAIL_CHANGE,
-      subject: "Verify Your New Email Address",
+      subject: "Confirm Your Email Change Request",
       userId: payload.userId,
-      toEmail: payload.newEmail,
+      toEmail: payload.toEmail || payload.newEmail,
       payload,
     });
 

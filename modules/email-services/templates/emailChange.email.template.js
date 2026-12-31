@@ -37,7 +37,7 @@ export const prepareEmailChangeEmailFormat = (data) => {
     return null;
   }
 
-  const subject = `Verify your new email address for ${data.app.name}`;
+  const subject = `Confirm your email change request for ${data.app.name}`;
 
   const text = `
 Hi ${data.user.name},
@@ -93,7 +93,7 @@ Need help? ${data.app.supportEmail}
     <p>Hi ${data.user.name},</p>
 
     <h2 style="margin:0;font-size:28px;font-weight:700;color:#000000;">
-      Verify your new email
+      Confirm your email change
     </h2>
 
     <p>

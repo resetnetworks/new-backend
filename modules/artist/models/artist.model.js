@@ -266,6 +266,13 @@ const artistSchema = new mongoose.Schema(
       // index: true,
     },
 
+    /* ---------- Audience Metrics ---------- */
+    followerCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+
     /* ---------- Upload Controls ---------- */
     uploadVersion: {
       type: Number,

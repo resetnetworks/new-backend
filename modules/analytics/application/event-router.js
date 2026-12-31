@@ -156,9 +156,13 @@ export const eventRouter = {
         console.warn(`[Analytics] Funnel ${funnelId || "N/A"}: Payment abandoned`);
         break;
 
-      case ANALYTICS_EVENTS.SUBSCRIPTION_ACTIVATED:
-      case EVENT_TYPES.SUBSCRIPTION_STARTED: {
+      case ANALYTICS_EVENTS.SUBSCRIPTION_ACTIVATED: {
         console.log(`[Analytics] Funnel ${funnelId || "N/A"}: Subscription activated for user ${userId}`);
+        break;
+      }
+
+      case EVENT_TYPES.SUBSCRIPTION_STARTED: {
+        console.log(`[Analytics] Funnel ${funnelId || "N/A"}: Subscription started for user ${userId}`);
         if (artistId) {
           await analyticsRepository.updateArtistDailyStats({
             artistId,

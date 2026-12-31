@@ -1,6 +1,7 @@
 import express from "express";
 import { authenticateUser } from "../middleware/authenticate.js";
 import { authorizeRoles } from "../middleware/authorize.js";
+import { injectWorkspaceContext } from "../middleware/injectWorkspaceContext.js";
 import { isAdmin } from "../middleware/isAdmin.js";
 import { monetizeArtist } from "../controllers/monetize.js";
 import { getMyMonetizationStatus } from "../controllers/monetize.js";
@@ -21,6 +22,7 @@ router.post(
 router.get(
   "/artists/me/monetization-setup-status",
   authenticateUser,
+  injectWorkspaceContext(),
   authorizeRoles("artist"),
   getMyMonetizationSetupStatus
 );
@@ -28,6 +30,7 @@ router.get(
 router.get(
   "/artists/me/monetization-status",
   authenticateUser,
+  injectWorkspaceContext(),
   authorizeRoles("artist"),
   getMyMonetizationStatus
 );

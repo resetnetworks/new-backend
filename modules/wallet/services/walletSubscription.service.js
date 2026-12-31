@@ -62,21 +62,75 @@ async function dispatchSubscriptionSideEffects({
       subscriberId: userId,
       itemId: artistId,
     }).catch(() => {});
+  } catch (sideEffectErr) {
+    console.warn("Non-fatal side-effect warning:", sideEffectErr.message);
+  }
+}
 
-    eventDispatcher.publish({
+/**
+ * Dispatches non-blocking subscription start & funnel analytics for trials and paid activations
+ */
+async function dispatchSubscriptionAnalytics({
+  funnelId,
+  userId,
+  artistId,
+  subscriptionId,
+  transactionId,
+  platformSubId,
+  cycle,
+  amount = 0,
+  currency = "INR",
+  validUntil,
+  isTrial = false,
+}) {
+  try {
+    const { eventDispatcher, EVENT_TYPES, analyticsService } = await import("../../analytics/index.js");
+
+    await eventDispatcher.publish({
       eventName: EVENT_TYPES.SUBSCRIPTION_STARTED,
       userId,
       artistId,
+      ...(funnelId ? { funnelId } : {}),
       properties: {
-        transactionId,
+        transactionId: transactionId || subscriptionId,
         externalSubscriptionId: platformSubId,
         gateway: "wallet",
         cycle,
         amount,
+        isTrial,
       },
     });
-  } catch (sideEffectErr) {
-    console.warn("Non-fatal side-effect warning:", sideEffectErr.message);
+
+    if (funnelId) {
+      await analyticsService.completePaymentFunnel({
+        funnelId,
+        gatewaySessionId: platformSubId,
+        userId,
+        artistId,
+        planId: cycle,
+        transactionId: transactionId || subscriptionId,
+        amount,
+        currency,
+        gateway: "wallet",
+        metadata: {
+          externalSubscriptionId: platformSubId,
+          cycle,
+          isTrial,
+        },
+      });
+    }
+
+    await analyticsService.recordSubscriptionActivated({
+      funnelId,
+      subscriptionId: subscriptionId || transactionId || platformSubId,
+      externalSubscriptionId: platformSubId,
+      userId,
+      artistId,
+      cycle,
+      validUntil,
+    });
+  } catch (analyticsErr) {
+    console.warn("Non-fatal subscription analytics warning:", analyticsErr.message);
   }
 }
 
@@ -91,6 +145,7 @@ export const walletSubscriptionService = {
     cycle = "1m",
     currency = DEFAULT_WALLET_CURRENCY,
     isTrialRequested = false,
+    funnelId = null,
   }) {
     if (!userId) throw new BadRequestError("User ID is required");
     if (!artistId) throw new BadRequestError("Artist ID is required");
@@ -134,7 +189,7 @@ export const walletSubscriptionService = {
       const trialEndsAt = new Date(Date.now() + trialDays * 86400 * 1000);
       const platformSubId = `sub_wlt_${randomUUID()}`;
 
-      await Subscription.findOneAndUpdate(
+      const trialSub = await Subscription.findOneAndUpdate(
         { userId, artistId },
         {
           userId,
@@ -156,7 +211,7 @@ export const walletSubscriptionService = {
       );
 
       // Create $0 audit transaction
-      await Transaction.create({
+      const trialTransaction = await Transaction.create({
         userId,
         artistId,
         itemId: artistId,
@@ -174,6 +229,20 @@ export const walletSubscriptionService = {
           externalSubscriptionId: platformSubId,
           isTrial: true,
         },
+      });
+
+      await dispatchSubscriptionAnalytics({
+        funnelId,
+        userId,
+        artistId,
+        subscriptionId: trialSub?._id,
+        transactionId: trialTransaction?._id,
+        platformSubId,
+        cycle,
+        amount: 0,
+        currency: currency.toUpperCase(),
+        validUntil: trialEndsAt,
+        isTrial: true,
       });
 
       return {
@@ -340,6 +409,20 @@ export const walletSubscriptionService = {
       },
       { upsert: true, new: true, setDefaultsOnInsert: true }
     );
+
+    await dispatchSubscriptionAnalytics({
+      funnelId,
+      userId,
+      artistId,
+      subscriptionId: subscription?._id,
+      transactionId: transaction._id,
+      platformSubId,
+      cycle,
+      amount,
+      currency: selectedCurrency,
+      validUntil,
+      isTrial: false,
+    });
 
     // 10. Non-blocking invoice email & notification dispatch (skipped in tests)
     if (process.env.NODE_ENV !== "test") {

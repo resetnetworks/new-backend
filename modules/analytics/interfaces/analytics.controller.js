@@ -6,6 +6,51 @@ import { eventDispatcher } from "../application/eventDispatcher.js";
 import { analyticsService } from "../application/analytics.service.js";
 import { analyticsRepository } from "../infrastructure/analytics.repository.js";
 import { MAX_BATCH_EVENT_SIZE } from "../domain/analytics.constants.js";
+import { isServerOnlyEventName } from "../domain/event.types.js";
+import { Song } from "../../../models/song.model.js";
+
+const PLATFORM_FUNNEL_TARGETS = new Set(["all", "platform", "total"]);
+
+const hasRole = (user, allowedRoles) => {
+  const role = user?.role;
+  const userRoles = Array.isArray(role) ? role : role ? [role] : [];
+  return userRoles.some((r) => allowedRoles.includes(r));
+};
+
+const hasAdminRole = (user) => hasRole(user, ["admin"]);
+
+const authorizeStatsAccess = (req, res, allowedRoles = ["artist", "admin"]) => {
+  if (!req.user) {
+    res.status(StatusCodes.UNAUTHORIZED).json({
+      success: false,
+      message: "Authentication required to access statistics",
+    });
+    return false;
+  }
+
+  if (!hasRole(req.user, allowedRoles)) {
+    res.status(StatusCodes.FORBIDDEN).json({
+      success: false,
+      message: "Access denied",
+    });
+    return false;
+  }
+
+  return true;
+};
+
+/**
+ * Rejects unauthenticated requests with 401 when optional authenticateUser leaves req.user null.
+ */
+export const requireAuthenticatedUser = (req, res, next) => {
+  if (!req.user) {
+    return res.status(StatusCodes.UNAUTHORIZED).json({
+      success: false,
+      message: "Authentication required",
+    });
+  }
+  return next();
+};
 
 /**
  * Infer device type, browser, and OS from User-Agent header
@@ -52,6 +97,13 @@ export const trackClientEvent = async (req, res) => {
     const { eventId, eventType, eventName, funnelId, artistId, planId, metadata, properties } = req.body;
 
     const resolvedEventType = eventType || eventName;
+    if (isServerOnlyEventName(resolvedEventType)) {
+      return res.status(StatusCodes.FORBIDDEN).json({
+        success: false,
+        message: "Server-authoritative event type cannot be ingested from client",
+      });
+    }
+
     const userId = req.user?._id ? req.user._id.toString() : null;
     const isValidArtistId = artistId && mongoose.Types.ObjectId.isValid(artistId);
 
@@ -93,17 +145,58 @@ export const trackClientEvent = async (req, res) => {
 
 export const getFunnelAnalytics = async (req, res) => {
   try {
+    if (!authorizeStatsAccess(req, res, ["artist", "admin"])) {
+      return;
+    }
+
     const { artistId } = req.params;
     const { startDate, endDate, range } = req.query;
+    const isAdmin = hasAdminRole(req.user);
 
-    const normalizedArtistId =
-      !artistId ||
-      artistId === "all" ||
-      artistId === "platform" ||
-      artistId === "total" ||
-      !mongoose.Types.ObjectId.isValid(artistId)
-        ? null
-        : artistId;
+    let normalizedArtistId = null;
+
+    if (isAdmin) {
+      if (!artistId || PLATFORM_FUNNEL_TARGETS.has(artistId)) {
+        normalizedArtistId = null;
+      } else if (mongoose.Types.ObjectId.isValid(artistId)) {
+        normalizedArtistId = artistId;
+      } else {
+        return res.status(StatusCodes.BAD_REQUEST).json({
+          success: false,
+          message: "Invalid artistId",
+        });
+      }
+    } else {
+      if (!req.user.artistId) {
+        return res.status(StatusCodes.FORBIDDEN).json({
+          success: false,
+          message: "Access denied",
+        });
+      }
+
+      if (!artistId || PLATFORM_FUNNEL_TARGETS.has(artistId)) {
+        return res.status(StatusCodes.FORBIDDEN).json({
+          success: false,
+          message: "Access denied",
+        });
+      }
+
+      if (!mongoose.Types.ObjectId.isValid(artistId)) {
+        return res.status(StatusCodes.BAD_REQUEST).json({
+          success: false,
+          message: "Invalid artistId",
+        });
+      }
+
+      if (String(artistId) !== String(req.user.artistId)) {
+        return res.status(StatusCodes.FORBIDDEN).json({
+          success: false,
+          message: "Access denied",
+        });
+      }
+
+      normalizedArtistId = String(req.user.artistId);
+    }
 
     const metrics = await analyticsService.getFunnelMetrics({
       artistId: normalizedArtistId,
@@ -127,6 +220,10 @@ export const getFunnelAnalytics = async (req, res) => {
 
 export const getFunnelJourney = async (req, res) => {
   try {
+    if (!authorizeStatsAccess(req, res, ["admin"])) {
+      return;
+    }
+
     const { funnelId } = req.params;
 
     if (!funnelId) {
@@ -198,12 +295,26 @@ export const analyticsController = {
       const headerSessionId = req.headers["x-session-id"] || null;
       const authenticatedUserId = req.user?._id || null;
 
-      // Enrich events with server-side context where missing
-      const enrichedEvents = rawEvents.map((ev) => {
+      // Partition client-allowed vs server-authoritative events before enrichment/dispatch
+      const allowedIndices = [];
+      const enrichedEvents = [];
+      const resultsByIndex = new Array(rawEvents.length);
+
+      rawEvents.forEach((ev, idx) => {
+        const resolvedEventName = ev.eventName || ev.eventType;
+        if (isServerOnlyEventName(resolvedEventName)) {
+          resultsByIndex[idx] = {
+            success: false,
+            eventId: ev.eventId || null,
+            error: "Server-authoritative event type cannot be ingested from client",
+          };
+          return;
+        }
+
         const existingContext = ev.context || {};
         const existingProperties = ev.properties || ev.metadata || {};
-        const resolvedEventName = ev.eventName || ev.eventType;
-        return {
+        allowedIndices.push(idx);
+        enrichedEvents.push({
           ...ev,
           eventName: resolvedEventName,
           eventType: resolvedEventName,
@@ -224,23 +335,37 @@ export const analyticsController = {
             platform: existingContext.platform || "web",
             ipHash: existingContext.ipHash || ipHash,
           },
+        });
+      });
+
+      if (enrichedEvents.length === 0) {
+        return res.status(StatusCodes.FORBIDDEN).json({
+          success: false,
+          accepted: 0,
+          rejected: resultsByIndex.length,
+          message: "Server-authoritative event types cannot be ingested from client",
+          results: resultsByIndex,
+        });
+      }
+
+      // Dispatch allowed events to asynchronous BullMQ queue
+      const dispatchResults = await eventDispatcher.publishBatch(enrichedEvents);
+      dispatchResults.forEach((r, i) => {
+        resultsByIndex[allowedIndices[i]] = {
+          success: r.success,
+          eventId: r.eventId,
+          error: r.error,
         };
       });
 
-      // Dispatch to asynchronous BullMQ queue
-      const results = await eventDispatcher.publishBatch(enrichedEvents);
-      const accepted = results.filter((r) => r.success).length;
-      const rejected = results.filter((r) => !r.success).length;
+      const accepted = resultsByIndex.filter((r) => r.success).length;
+      const rejected = resultsByIndex.filter((r) => !r.success).length;
 
       return res.status(StatusCodes.ACCEPTED).json({
         success: true,
         accepted,
         rejected,
-        results: results.map((r) => ({
-          success: r.success,
-          eventId: r.eventId,
-          error: r.error,
-        })),
+        results: resultsByIndex,
       });
     } catch (err) {
       console.error("[AnalyticsController] Ingestion error:", err);
@@ -256,14 +381,42 @@ export const analyticsController = {
    */
   async getSongStats(req, res) {
     try {
-      if (!req.user) {
-        return res.status(StatusCodes.UNAUTHORIZED).json({
-          success: false,
-          message: "Authentication required to access statistics",
-        });
+      if (!authorizeStatsAccess(req, res, ["artist", "admin"])) {
+        return;
       }
 
       const { songId } = req.params;
+      if (!songId || !mongoose.Types.ObjectId.isValid(songId)) {
+        return res.status(StatusCodes.BAD_REQUEST).json({
+          success: false,
+          message: "Invalid songId",
+        });
+      }
+
+      if (!hasAdminRole(req.user)) {
+        if (!req.user.artistId) {
+          return res.status(StatusCodes.FORBIDDEN).json({
+            success: false,
+            message: "Access denied",
+          });
+        }
+
+        const song = await Song.findById(songId).select("artist").lean();
+        if (!song) {
+          return res.status(StatusCodes.NOT_FOUND).json({
+            success: false,
+            message: "Song not found",
+          });
+        }
+
+        if (String(song.artist) !== String(req.user.artistId)) {
+          return res.status(StatusCodes.FORBIDDEN).json({
+            success: false,
+            message: "Access denied",
+          });
+        }
+      }
+
       const { startDate, endDate, limit } = req.query;
       const stats = await analyticsService.getSongStats(songId, {
         startDate,
@@ -285,19 +438,25 @@ export const analyticsController = {
    */
   async getArtistStats(req, res) {
     try {
-      if (!req.user) {
-        return res.status(StatusCodes.UNAUTHORIZED).json({
-          success: false,
-          message: "Authentication required to access statistics",
-        });
+      if (!authorizeStatsAccess(req, res, ["artist", "admin"])) {
+        return;
       }
 
       const artistId = req.params.artistId || req.user?.artistId;
-      if (!artistId) {
+      if (!artistId || !mongoose.Types.ObjectId.isValid(artistId)) {
         return res.status(StatusCodes.BAD_REQUEST).json({
           success: false,
-          message: "artistId is required",
+          message: "Valid artistId is required",
         });
+      }
+
+      if (!hasAdminRole(req.user)) {
+        if (!req.user.artistId || String(artistId) !== String(req.user.artistId)) {
+          return res.status(StatusCodes.FORBIDDEN).json({
+            success: false,
+            message: "Access denied",
+          });
+        }
       }
 
       const { startDate, endDate, limit } = req.query;

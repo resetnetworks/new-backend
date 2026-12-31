@@ -19,7 +19,7 @@ const requireAuthenticatedUserId = (req) => {
 export const createWalletSubscription = async (req, res) => {
   const userId = requireAuthenticatedUserId(req);
   const { artistId } = req.params;
-  const { cycle = "1m", currency = DEFAULT_WALLET_CURRENCY, isTrial = false } = req.body;
+  const { cycle = "1m", currency = DEFAULT_WALLET_CURRENCY, isTrial = false, funnelId } = req.body;
 
   const result = await walletSubscriptionService.subscribeWithWallet({
     userId,
@@ -27,6 +27,7 @@ export const createWalletSubscription = async (req, res) => {
     cycle,
     currency,
     isTrialRequested: Boolean(isTrial),
+    funnelId,
   });
 
   if (!result.success) {

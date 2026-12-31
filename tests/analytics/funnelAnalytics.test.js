@@ -204,6 +204,7 @@ describe("Funnel Analytics & Payment Abandoned Pipeline", () => {
       jest.spyOn(analyticsService, "getFunnelMetrics").mockResolvedValue(mockMetrics);
 
       const req = {
+        user: { role: "artist", artistId: mockArtistId },
         params: { artistId: mockArtistId },
         query: { range: "30d" },
       };

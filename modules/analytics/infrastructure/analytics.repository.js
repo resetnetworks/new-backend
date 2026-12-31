@@ -18,6 +18,48 @@ export const getDayString = (date = new Date()) => {
   return `${year}-${month}-${day}`;
 };
 
+const toObjectId = (value) => {
+  if (!value) return null;
+  if (value instanceof mongoose.Types.ObjectId) return value;
+  if (mongoose.isValidObjectId(value)) return new mongoose.Types.ObjectId(value);
+  return value;
+};
+
+/**
+ * Builds an atomic aggregation pipeline update that clamps counters at >= 0
+ * and keeps uniqueListeners / uniqueListenersCount consistent in one round-trip.
+ */
+const buildNonNegativeDailyStatsPipeline = ({
+  counterFields,
+  increments = {},
+  listenerId,
+  insertDefaults = {},
+}) => {
+  const stageOneSet = {};
+
+  for (const [key, defaultValue] of Object.entries(insertDefaults)) {
+    stageOneSet[key] = { $ifNull: [`$${key}`, defaultValue] };
+  }
+
+  for (const field of counterFields) {
+    const delta = Number(increments[field]) || 0;
+    const baseExpr = { $ifNull: [`$${field}`, 0] };
+    stageOneSet[field] = delta !== 0
+      ? { $max: [0, { $add: [baseExpr, delta] }] }
+      : { $max: [0, baseExpr] };
+  }
+
+  const normalizedListener = listenerId ? String(listenerId) : null;
+  stageOneSet.uniqueListeners = normalizedListener
+    ? { $setUnion: [{ $ifNull: ["$uniqueListeners", []] }, [normalizedListener]] }
+    : { $ifNull: ["$uniqueListeners", []] };
+
+  return [
+    { $set: stageOneSet },
+    { $set: { uniqueListenersCount: { $size: "$uniqueListeners" } } },
+  ];
+};
+
 export const analyticsRepository = {
   /**
    * Persists raw event into MongoDB.
@@ -301,44 +343,25 @@ export const analyticsRepository = {
     if (!songId) return;
 
     const date = dateStr || getDayString();
-    const updateOps = {};
+    const songObjectId = toObjectId(songId);
+    const artistObjectId = toObjectId(artistId);
 
-    // 1. Numeric increments
-    const incFields = {};
-    if (increments.plays) incFields.plays = increments.plays;
-    if (increments.qualifiedPlays) incFields.qualifiedPlays = increments.qualifiedPlays;
-    if (increments.completions) incFields.completions = increments.completions;
-    if (increments.skips) incFields.skips = increments.skips;
-    if (increments.likes) incFields.likes = increments.likes;
+    const pipeline = buildNonNegativeDailyStatsPipeline({
+      counterFields: ["plays", "qualifiedPlays", "completions", "skips", "likes"],
+      increments,
+      listenerId,
+      insertDefaults: {
+        songId: songObjectId,
+        artistId: artistObjectId,
+        date,
+      },
+    });
 
-    if (Object.keys(incFields).length > 0) {
-      updateOps.$inc = incFields;
-    }
-
-    // 2. Set on insert fields
-    updateOps.$setOnInsert = {
-      songId,
-      artistId: artistId || null,
-      date,
-    };
-
-    // 3. Unique listener tracking
-    if (listenerId) {
-      updateOps.$addToSet = { uniqueListeners: listenerId };
-    }
-
-    const doc = await SongDailyStats.findOneAndUpdate(
-      { songId, date },
-      updateOps,
-      { upsert: true, new: true, setDefaultsOnInsert: true }
+    return SongDailyStats.findOneAndUpdate(
+      { songId: songObjectId, date },
+      pipeline,
+      { upsert: true, new: true }
     );
-
-    if (doc && doc.uniqueListeners && doc.uniqueListenersCount !== doc.uniqueListeners.length) {
-      doc.uniqueListenersCount = doc.uniqueListeners.length;
-      await doc.save();
-    }
-
-    return doc;
   },
 
   /**
@@ -348,43 +371,32 @@ export const analyticsRepository = {
     if (!artistId) return;
 
     const date = dateStr || getDayString();
-    const updateOps = {};
+    const artistObjectId = toObjectId(artistId);
 
-    const incFields = {};
-    if (increments.plays) incFields.plays = increments.plays;
-    if (increments.qualifiedPlays) incFields.qualifiedPlays = increments.qualifiedPlays;
-    if (increments.likes) incFields.likes = increments.likes;
-    if (increments.followers) incFields.followers = increments.followers;
-    if (increments.subscriptionsStarted) incFields.subscriptionsStarted = increments.subscriptionsStarted;
-    if (increments.subscriptionsRenewed) incFields.subscriptionsRenewed = increments.subscriptionsRenewed;
-    if (increments.purchasesCompleted) incFields.purchasesCompleted = increments.purchasesCompleted;
-    if (increments.revenueCents) incFields.revenueCents = increments.revenueCents;
+    const pipeline = buildNonNegativeDailyStatsPipeline({
+      counterFields: [
+        "plays",
+        "qualifiedPlays",
+        "likes",
+        "followers",
+        "subscriptionsStarted",
+        "subscriptionsRenewed",
+        "purchasesCompleted",
+        "revenueCents",
+      ],
+      increments,
+      listenerId,
+      insertDefaults: {
+        artistId: artistObjectId,
+        date,
+      },
+    });
 
-    if (Object.keys(incFields).length > 0) {
-      updateOps.$inc = incFields;
-    }
-
-    updateOps.$setOnInsert = {
-      artistId,
-      date,
-    };
-
-    if (listenerId) {
-      updateOps.$addToSet = { uniqueListeners: listenerId };
-    }
-
-    const doc = await ArtistDailyStats.findOneAndUpdate(
-      { artistId, date },
-      updateOps,
-      { upsert: true, new: true, setDefaultsOnInsert: true }
+    return ArtistDailyStats.findOneAndUpdate(
+      { artistId: artistObjectId, date },
+      pipeline,
+      { upsert: true, new: true }
     );
-
-    if (doc && doc.uniqueListeners && doc.uniqueListenersCount !== doc.uniqueListeners.length) {
-      doc.uniqueListenersCount = doc.uniqueListeners.length;
-      await doc.save();
-    }
-
-    return doc;
   },
 };
 

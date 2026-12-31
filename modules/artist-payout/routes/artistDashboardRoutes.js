@@ -7,11 +7,12 @@ import {
 
 import { authenticateUser } from "../../../middleware/authenticate.js";
 import { authorizeRoles } from "../../../middleware/authorize.js";
+import { injectWorkspaceContext } from "../../../middleware/injectWorkspaceContext.js";
 
 const router = express.Router();
 
-router.get("/balance", authenticateUser, authorizeRoles("artist"), getArtistBalance);
-router.get("/ledger", authenticateUser, authorizeRoles("artist"), getArtistLedger);
-router.get("/payouts", authenticateUser, authorizeRoles("artist"), getArtistPayouts);
+router.get("/balance", authenticateUser, injectWorkspaceContext("viewPayments"), authorizeRoles("artist"), getArtistBalance);
+router.get("/ledger", authenticateUser, injectWorkspaceContext("viewPayments"), authorizeRoles("artist"), getArtistLedger);
+router.get("/payouts", authenticateUser, injectWorkspaceContext("viewPayments"), authorizeRoles("artist"), getArtistPayouts);
 
 export default router;
