@@ -77,44 +77,53 @@ export const enrichEntityIds = async (eventData) => {
   return eventData;
 };
 
-export const analyticsWorker = new Worker(
-  ANALYTICS_QUEUE_NAME,
-  async (job) => {
-    try {
-      if (job.name === ABANDONMENT_CHECK_JOB) {
-        const { attemptId } = job.data;
-        console.log(`[AnalyticsWorker] Running abandonment check for attempt: ${attemptId}`);
-        await analyticsService.checkAndAbandonPayment(attemptId);
-        return { success: true, processed: "abandonment_check", attemptId };
-      }
-
-      let eventData = job.data;
-
-      // 1. Automatically enrich missing entity IDs from slugs if present
-      eventData = await enrichEntityIds(eventData);
-
-      // 2. Idempotent raw storage
-      const { isDuplicate } = await analyticsRepository.saveRawEvent(eventData);
-
-      if (isDuplicate) {
-        // Event was already processed — skip side effects to prevent double counting
-        return { status: "duplicate_skipped", eventId: eventData.eventId };
-      }
-
-      // 3. Route derived analytics (Recently Played, Daily aggregations, Funnels)
-      await eventRouter.route(eventData);
-
-      return { status: "processed", eventId: eventData.eventId };
-    } catch (err) {
-      console.error(`[AnalyticsWorker] Failed processing job ${job.id} (${job.name}):`, err.message);
-      throw err;
+export const processAnalyticsJob = async (job) => {
+  try {
+    if (job.name === ABANDONMENT_CHECK_JOB) {
+      const { attemptId } = job.data;
+      console.log(`[AnalyticsWorker] Running abandonment check for attempt: ${attemptId}`);
+      await analyticsService.checkAndAbandonPayment(attemptId);
+      return { success: true, processed: "abandonment_check", attemptId };
     }
-  },
-  {
-    connection: redisConnection,
-    concurrency: 5,
+
+    let eventData = job.data;
+
+    // 1. Automatically enrich missing entity IDs from slugs if present
+    eventData = await enrichEntityIds(eventData);
+
+    // 2. Idempotent raw storage
+    const { isDuplicate } = await analyticsRepository.saveRawEvent(eventData);
+
+    if (isDuplicate) {
+      // Event was already processed — skip side effects to prevent double counting
+      return { status: "duplicate_skipped", eventId: eventData.eventId };
+    }
+
+    // 3. Route derived analytics (Recently Played, Daily aggregations, Funnels)
+    await eventRouter.route(eventData);
+
+    return { status: "processed", eventId: eventData.eventId };
+  } catch (err) {
+    console.error(`[AnalyticsWorker] Failed processing job ${job.id} (${job.name}):`, err.message);
+    throw err;
   }
-);
+};
+
+export const analyticsWorker =
+  process.env.NODE_ENV === "test"
+    ? {
+        processFn: processAnalyticsJob,
+        close: async () => {},
+        on: () => {},
+      }
+    : new Worker(
+        ANALYTICS_QUEUE_NAME,
+        processAnalyticsJob,
+        {
+          connection: redisConnection,
+          concurrency: 5,
+        }
+      );
 
 analyticsWorker.on("completed", (job) => {
   // Debug log on successful processing

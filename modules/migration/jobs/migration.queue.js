@@ -14,6 +14,9 @@ const defaultOptions = {
   },
 };
 
-export const migrationQueue = new Queue("migrationQueue", defaultOptions);
+export const migrationQueue =
+  process.env.NODE_ENV === "test"
+    ? { add: async () => {}, close: async () => {} }
+    : new Queue("migrationQueue", defaultOptions);
 
 export default migrationQueue;

@@ -43,6 +43,7 @@ const songDailyStatsSchema = new mongoose.Schema(
     likes: {
       type: Number,
       default: 0,
+      min: 0,
     },
     uniqueListeners: {
       type: [String], // Array of unique (userId || anonymousId)

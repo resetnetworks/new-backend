@@ -13,6 +13,7 @@ import { Song } from "../../../models/song.model.js";
 import { Workspace } from "../../workspace/workspace.model.js";
 import config from "../config.js";
 import { convertCurrencies } from "../../../utils/convertCurrencies.js";
+import { BadRequestError } from "../../../errors/index.js";
 
 
 
@@ -90,7 +91,7 @@ export const importMigration = async (jobId, userId, releases = []) => {
 
   const migrationAlbums = await migrationAlbumRepository.findByJobId(jobId);
 
-  const session = await mongooseBackend.startSession();
+  const session = await mongoose.startSession();
   session.startTransaction();
 
   try {
@@ -218,21 +219,27 @@ const copyAssetToProduction = async (oldKey) => {
 export const publishAlbumToProduction = async (albumId, userId, payload) => {
   const album = await migrationAlbumRepository.findById(albumId);
   if (!album) throw new Error("Draft album not found");
+  if (album.status === "PUBLISHED") {
+    throw new BadRequestError("Draft album has already been published");
+  }
 
   const artist = await migrationArtistRepository.findById(album.artistId);
   if (!artist) throw new Error("Draft artist not found");
 
   const mtracks = await migrationTrackRepository.findByAlbumId(albumId);
   if (!mtracks || mtracks.length === 0) {
-    throw new Error("Cannot publish: Album has no tracks");
+    throw new BadRequestError("Cannot publish: Album has no tracks");
   }
 
-  // Ensure all tracks have audio files uploaded
-  const missingAudioTracks = mtracks.filter((t) => !t.audioKey);
+  // Ensure all tracks have audio files uploaded (critical for Spotify metadata-only imports)
+  const missingAudioTracks = mtracks.filter(
+    (t) => !t.audioKey || t.audioStatus === "MISSING"
+  );
   if (missingAudioTracks.length > 0) {
     const titles = missingAudioTracks.map((t) => `"${t.title}"`).join(", ");
-    throw new Error(`Cannot publish: The following tracks are missing audio files: ${titles}`);
-
+    throw new BadRequestError(
+      `Cannot publish: The following tracks are missing audio files: ${titles}`
+    );
   }
 
   const accessType = album.accessType || "subscription";
@@ -370,7 +377,13 @@ export const publishAlbumToProduction = async (albumId, userId, payload) => {
     await album.save({ session });
 
     if (job) {
-      await migrationJobRepository.updateStatus(job._id, "IMPORTED", 100, "COMPLETED");
+      const siblingAlbums = await migrationAlbumRepository.findByJobId(job._id);
+      const hasRemainingDrafts = siblingAlbums.some(
+        (a) => a._id.toString() !== album._id.toString() && a.status === "DRAFT"
+      );
+      if (!hasRemainingDrafts) {
+        await migrationJobRepository.updateStatus(job._id, "IMPORTED", 100, "COMPLETED");
+      }
     }
 
     await session.commitTransaction();

@@ -1,5 +1,5 @@
 import Stripe from "stripe";
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+export const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || "sk_test_placeholder");
 
 /**
  * 🔁 Create a recurring Stripe price for an artist subscription
@@ -31,12 +31,24 @@ export const createArtistStripeSubscriptionPrice = async (artistName, priceInRup
  * @param {object} metadata - Optional: { itemType, itemId, transactionId }
  * @returns Stripe PaymentIntent
  */
-export const createStripePaymentIntent = async (amount, userId, metadata = {}) => {
+export const createStripePaymentIntent = async (
+  amount,
+  userId,
+  metadata = {},
+  currency = "inr"
+) => {
+  const normalizedCurrency = (currency || "inr").toLowerCase();
+  const zeroDecimalCurrencies = ["jpy", "krw", "vnd", "huf"];
+  const unitAmount = zeroDecimalCurrencies.includes(normalizedCurrency)
+    ? Math.round(Number(amount))
+    : Math.round(Number(amount) * 100);
+
   const paymentIntent = await stripe.paymentIntents.create({
-    amount: amount * 100,
-    currency: "inr",
-    description: "Artist Subscription Payment",
-    statement_descriptor: "Streamify Music",
+    amount: unitAmount,
+    currency: normalizedCurrency,
+    payment_method_types: ["card"],
+    description: metadata?.itemType === "wallet-recharge" ? "Reset Wallet Recharge" : "Artist Subscription Payment",
+    statement_descriptor_suffix: metadata?.itemType === "wallet-recharge" ? "WALLET" : "SUB",
     shipping: {
       name: "Test User",
       address: {

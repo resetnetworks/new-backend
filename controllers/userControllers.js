@@ -4,7 +4,7 @@ import generateToken from "../utils/generateToken.js";
 import bcrypt from "bcrypt";
 import crypto from "crypto";
 import { StatusCodes } from 'http-status-codes';
-import { BadRequestError, UnauthorizedError, } from "../errors/index.js";
+import { BadRequestError, ConflictError, UnauthenticatedError, UnauthorizedError } from "../errors/index.js";
 import { shapeUserResponse } from "../dto/user.dto.js";
 import Session from "../models/Session.js";
 import { Subscription } from "../models/Subscription.js";
@@ -215,10 +215,10 @@ export const loginUser = async (req, res) => {
   // });
   // :jigsaw: Shape user response (remove sensitive fields)
   // 
-  // 2️⃣ Fetch active subscriptions
+  // 2️⃣ Fetch active and trialing subscriptions
   const subscriptions = await Subscription.find({
     userId: user._id,
-    status: "active",
+    status: { $in: ["active", "trialing"] },
     validUntil: { $gt: new Date() },
   })
     .select("artistId")
@@ -299,10 +299,10 @@ export const myProfile = async (req, res) => {
     throw new NotFoundError("User not found");
   }
 
-  // 2️⃣ Fetch active subscriptions
+  // 2️⃣ Fetch active and trialing subscriptions
   const subscriptions = await Subscription.find({
     userId: user._id,
-    status: "active",
+    status: { $in: ["active", "trialing"] },
     validUntil: { $gt: new Date() },
   })
     .select("artistId")
@@ -577,49 +577,142 @@ export const getRecentlyPlayed = async (req, res) => {
 };
 
 
-export const changeEmail = async (req, res) => {
-  const { email, newEmail } = req.body;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const MAX_EMAIL_CHANGE_OTP_ATTEMPTS = 5;
 
-  const user = await User.findOne({ email });
-  if (!user) throw new BadRequestError("User not found");
+const timingSafeOtpEquals = (expectedOtp, providedOtp) => {
+  const a = Buffer.from(String(expectedOtp || ""), "utf8");
+  const b = Buffer.from(String(providedOtp || "").trim(), "utf8");
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+};
+
+export const changeEmail = async (req, res) => {
+  if (!req.user?._id) {
+    throw new UnauthenticatedError("Authentication required.");
+  }
+
+  const { email, newEmail } = req.body;
+  const normalizedNewEmail = typeof newEmail === "string" ? newEmail.trim().toLowerCase() : "";
+
+  if (!normalizedNewEmail || !EMAIL_REGEX.test(normalizedNewEmail)) {
+    throw new BadRequestError("Please provide a valid new email address.");
+  }
+
+  const user = await User.findById(req.user._id);
+  if (!user) {
+    throw new UnauthenticatedError("User not found.");
+  }
+
+  const currentEmail = String(user.email || "").trim().toLowerCase();
+  if (email && String(email).trim().toLowerCase() !== currentEmail) {
+    throw new BadRequestError("Provided email does not match your account email.");
+  }
+
+  if (normalizedNewEmail === currentEmail) {
+    throw new BadRequestError("New email must be different from your current email.");
+  }
+
+  const existingUser = await User.findOne({
+    email: normalizedNewEmail,
+    _id: { $ne: user._id },
+  })
+    .select("_id")
+    .lean();
+  if (existingUser) {
+    throw new ConflictError("Email is already in use by another account.");
+  }
 
   // 1️⃣ Generate 6-digit OTP
-  const otp = crypto.randomInt(100000, 999999).toString();
+  const otp = crypto.randomInt(100000, 1000000).toString();
 
   // 2️⃣ Store in Redis with 5-minute TTL (300 seconds)
   const redisKey = `email_change:${user._id}`;
-  await setCached(redisKey, { oldEmail: email, newEmail, otp }, 300);
+  await setCached(
+    redisKey,
+    {
+      userId: user._id.toString(),
+      oldEmail: currentEmail,
+      newEmail: normalizedNewEmail,
+      otp,
+      attempts: 0,
+    },
+    300
+  );
 
-  // 3️⃣ Send Email with OTP to newEmail via Background Job
+  // 3️⃣ Send OTP to the user's CURRENT (old) verified email so attackers cannot intercept it on a new email
   await EmailService.sendEmailChange({
     userId: user._id,
-    newEmail,
-    otp
+    toEmail: user.email,
+    newEmail: normalizedNewEmail,
+    otp,
   });
 
-  return res.status(StatusCodes.OK).json({ message: "Verification OTP sent to your new email." });
-}
+  return res.status(StatusCodes.OK).json({
+    message: "Verification OTP sent to your current email.",
+  });
+};
 
 export const verifyEmailChange = async (req, res) => {
-  const { email, otp } = req.body;
+  if (!req.user?._id) {
+    throw new UnauthenticatedError("Authentication required.");
+  }
 
-  const user = await User.findOne({ email });
-  if (!user) throw new BadRequestError("User not found");
+  const { email, otp } = req.body;
+  const submittedOtp = String(otp || "").trim();
+  if (!submittedOtp) {
+    throw new BadRequestError("OTP is required.");
+  }
+
+  const user = await User.findById(req.user._id);
+  if (!user) {
+    throw new UnauthenticatedError("User not found.");
+  }
+
+  const currentEmail = String(user.email || "").trim().toLowerCase();
+  if (email && String(email).trim().toLowerCase() !== currentEmail) {
+    throw new BadRequestError("Provided email does not match your account email.");
+  }
 
   const redisKey = `email_change:${user._id}`;
   const cachedData = await getCached(redisKey);
 
-  if (!cachedData) {
+  if (!cachedData || cachedData.oldEmail !== currentEmail) {
     throw new BadRequestError("OTP expired or not found. Please request a new one.");
   }
 
-  if (cachedData.otp !== otp) {
+  if (!timingSafeOtpEquals(cachedData.otp, submittedOtp)) {
+    const nextAttempts = Number(cachedData.attempts || 0) + 1;
+    if (nextAttempts >= MAX_EMAIL_CHANGE_OTP_ATTEMPTS) {
+      await redis.del(redisKey);
+      throw new BadRequestError("Too many invalid OTP attempts. Please request a new one.");
+    }
+    await setCached(redisKey, { ...cachedData, attempts: nextAttempts }, 300);
     throw new BadRequestError("Invalid OTP.");
   }
 
-  // 4️⃣ Update user's email
+  const collision = await User.findOne({
+    email: cachedData.newEmail,
+    _id: { $ne: user._id },
+  })
+    .select("_id")
+    .lean();
+  if (collision) {
+    await redis.del(redisKey);
+    throw new ConflictError("Email is already in use by another account.");
+  }
+
+  // 4️⃣ Update user's email & bump roleVersion to invalidate all existing JWTs
   user.email = cachedData.newEmail;
-  await user.save();
+  user.roleVersion = (user.roleVersion || 1) + 1;
+  try {
+    await user.save();
+  } catch (err) {
+    if (err?.code === 11000) {
+      throw new ConflictError("Email is already in use by another account.");
+    }
+    throw err;
+  }
 
   // 5️⃣ Clear the OTP from Redis
   await redis.del(redisKey);
@@ -632,11 +725,21 @@ export const verifyEmailChange = async (req, res) => {
     secure: process.env.NODE_ENV === "production",
   });
 
-  return res.status(StatusCodes.OK).json({ message: "Email changed successfully. Please log in again with your new email." });
-}
+  return res.status(StatusCodes.OK).json({
+    message: "Email changed successfully. Please log in again with your new email.",
+  });
+};
 
 export const changePassword = async (req, res) => {
+  if (!req.user?._id) {
+    throw new UnauthenticatedError("Authentication required.");
+  }
+
   const { currentPassword, newPassword, confirmNewPassword } = req.body;
+
+  if (!currentPassword || !newPassword) {
+    throw new BadRequestError("Current password and new password are required.");
+  }
 
   if (newPassword !== confirmNewPassword) {
     throw new BadRequestError("New passwords do not match.");
@@ -645,7 +748,11 @@ export const changePassword = async (req, res) => {
   // Need to get user with password explicitly selected
   const user = await User.findById(req.user._id).select("+password");
   if (!user) {
-    throw new BadRequestError("User not found.");
+    throw new UnauthenticatedError("User not found.");
+  }
+
+  if (!user.password) {
+    throw new BadRequestError("Password login is not configured for this account.");
   }
 
   const isMatch = await bcrypt.compare(currentPassword, user.password);
@@ -654,6 +761,8 @@ export const changePassword = async (req, res) => {
   }
 
   user.password = await bcrypt.hash(newPassword, 10);
+  // Bump roleVersion to invalidate all existing JWT sessions across devices
+  user.roleVersion = (user.roleVersion || 1) + 1;
   await user.save();
 
   // Logout the user (clear cookie / session)
@@ -695,6 +804,13 @@ export const refreshSession = async (req, res) => {
 
   if (!user) {
     throw new BadRequestError("User not found");
+  }
+
+  if (decodedData.roleVersion !== user.roleVersion) {
+    return res.status(StatusCodes.UNAUTHORIZED).json({
+      code: "ROLE_CHANGED",
+      message: "Your session is no longer valid. Please log in again.",
+    });
   }
 
   // Issue a fresh token with current role and roleVersion

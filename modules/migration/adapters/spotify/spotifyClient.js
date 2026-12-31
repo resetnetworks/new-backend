@@ -1,230 +1,343 @@
 import axios from "axios";
-import * as cheerio from "cheerio";
+import config, { assertSpotifyConfig } from "../../config.js";
 
-const USER_AGENTS = [
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.3 Safari/605.1.15",
-  "Mozilla/5.0 (X11; Linux x86_64; rv:123.0) Gecko/20100101 Firefox/123.0",
-];
+const SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token";
+const SPOTIFY_API_BASE_URL = "https://api.spotify.com/v1";
+const TOKEN_REFRESH_BUFFER_MS = 60 * 1000;
+const DEFAULT_MAX_RETRIES = 3;
+const DEFAULT_BASE_DELAY_MS = 1000;
 
-function getRandomUserAgent() {
-  return USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
+const RETRYABLE_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
+
+let cachedToken = null;
+let tokenExpiresAt = 0;
+let inFlightTokenPromise = null;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Clears the cached Spotify OAuth2 access token.
+ */
+export function clearSpotifyTokenCache() {
+  cachedToken = null;
+  tokenExpiresAt = 0;
 }
 
-async function fetchHtmlWithRetry(url, headers, retries = 3, delayMs = 2000) {
-  try {
-    const res = await axios.get(url, { timeout: TIMEOUT_MS, headers });
-    return res.data;
-  } catch (err) {
-    const status = err.response?.status;
-    if ((status === 429 || status === 503 || status === 403 || !status) && retries > 0) {
-      const retryAfterHeader = err.response?.headers?.["retry-after"];
-      const waitTime = retryAfterHeader
-        ? parseInt(retryAfterHeader, 10) * 1000
-        : delayMs * (4 - retries) + Math.floor(Math.random() * 1000);
+/**
+ * Computes retry wait time in ms, honoring Spotify's Retry-After header (seconds).
+ */
+function computeRetryDelayMs(err, attempt, baseDelayMs) {
+  const retryAfterHeader = err.response?.headers?.["retry-after"];
+  const retryAfterSeconds = Number(retryAfterHeader);
 
-      console.warn(
-        `[SpotifyClient] Request failed or rate limited (Status: ${status || "Network Error"}). Retrying ${url} in ${Math.round(waitTime)}ms... (${retries} retries left)`
-      );
-      await new Promise((resolve) => setTimeout(resolve, waitTime));
-      return fetchHtmlWithRetry(url, headers, retries - 1, delayMs * 1.5);
+  if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
+    return retryAfterSeconds * 1000;
+  }
+
+  const exponential = baseDelayMs * Math.pow(2, attempt);
+  const jitter = Math.floor(Math.random() * 500);
+  return exponential + jitter;
+}
+
+/**
+ * Fetches and caches a Spotify Web API Client Credentials access token.
+ * Deduplicates concurrent refresh calls via an in-flight promise.
+ */
+export async function getSpotifyAccessToken() {
+  assertSpotifyConfig();
+
+  const now = Date.now();
+  if (cachedToken && now < tokenExpiresAt - TOKEN_REFRESH_BUFFER_MS) {
+    return cachedToken;
+  }
+
+  if (inFlightTokenPromise) {
+    return inFlightTokenPromise;
+  }
+
+  inFlightTokenPromise = (async () => {
+    const credentials = Buffer.from(
+      `${config.SPOTIFY_CLIENT_ID}:${config.SPOTIFY_CLIENT_SECRET}`
+    ).toString("base64");
+
+    const response = await axios.post(
+      SPOTIFY_TOKEN_URL,
+      "grant_type=client_credentials",
+      {
+        timeout: config.SPOTIFY_REQUEST_TIMEOUT_MS,
+        headers: {
+          Authorization: `Basic ${credentials}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+      }
+    );
+
+    const { access_token: accessToken, expires_in: expiresIn } =
+      response.data || {};
+
+    if (!accessToken) {
+      throw new Error("Spotify token endpoint did not return an access_token");
     }
+
+    cachedToken = accessToken;
+    tokenExpiresAt = Date.now() + (Number(expiresIn) || 3600) * 1000;
+    return cachedToken;
+  })();
+
+  try {
+    return await inFlightTokenPromise;
+  } finally {
+    inFlightTokenPromise = null;
+  }
+}
+
+/**
+ * Executes an authenticated GET request against the Spotify Web API with
+ * automatic token refresh on 401 and exponential backoff on 429/5xx/network errors.
+ */
+export async function spotifyGet(
+  pathOrUrl,
+  params = {},
+  {
+    maxRetries = DEFAULT_MAX_RETRIES,
+    baseDelayMs = DEFAULT_BASE_DELAY_MS,
+  } = {}
+) {
+  const url = pathOrUrl.startsWith("http")
+    ? pathOrUrl
+    : `${SPOTIFY_API_BASE_URL}${pathOrUrl.startsWith("/") ? "" : "/"}${pathOrUrl}`;
+
+  let tokenRefreshedOn401 = false;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const token = await getSpotifyAccessToken();
+
+    try {
+      const response = await axios.get(url, {
+        timeout: config.SPOTIFY_REQUEST_TIMEOUT_MS,
+        params: pathOrUrl.startsWith("http") ? undefined : params,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/json",
+        },
+      });
+
+      return response.data;
+    } catch (err) {
+      const status = err.response?.status;
+
+      if (status === 401 && !tokenRefreshedOn401) {
+        tokenRefreshedOn401 = true;
+        clearSpotifyTokenCache();
+        continue;
+      }
+
+      const isRetryable = !status || RETRYABLE_STATUS_CODES.has(status);
+      if (isRetryable && attempt < maxRetries) {
+        const waitMs = computeRetryDelayMs(err, attempt, baseDelayMs);
+        console.warn(
+          `[SpotifyClient] Request failed (Status: ${status || "Network Error"}) for ${url}. Retrying in ${Math.round(waitMs)}ms...`
+        );
+        await sleep(waitMs);
+        continue;
+      }
+
+      err.statusCode = status || 503;
+      err.isRetryable = isRetryable;
+      throw err;
+    }
+  }
+}
+
+/**
+ * Parses a Spotify URL or URI into `{ type, id }`.
+ * Supports `https://open.spotify.com/[intl-xx/]artist|album/{id}` and `spotify:artist|album:{id}`.
+ */
+export function parseSpotifyResource(input, expectedType = null) {
+  if (!input || typeof input !== "string") {
+    const err = new Error("Spotify URL or URI is required");
+    err.statusCode = 400;
+    err.isRetryable = false;
     throw err;
   }
-}
 
-/**
- * Fetch HTML of a Spotify URL. Supports local mocking for testing.
- */
-export async function fetchHtml(url) {
-  if (process.env.MOCK_MIGRATION === "true") {
-    console.log(`[Mock Spotify Client] Intercepted fetchHtml for ${url}`);
-    if (url.includes("/album/") || url.includes("mock-album")) {
-      return `
-        <html>
-          <head>
-            <script type="application/ld+json">
-              {
-                "@context": "http://schema.org",
-                "@type": "MusicAlbum",
-                "name": "Mock Spotify Album",
-                "datePublished": "2026-08-01",
-                "genre": ["pop", "dance"],
-                "image": "https://f4.bcbits.com/img/a1234_10.jpg",
-                "track": {
-                  "@type": "ItemList",
-                  "itemListElement": [
-                    {
-                      "@type": "ListItem",
-                      "position": 1,
-                      "item": {
-                        "@type": "MusicRecording",
-                        "name": "Spotify Mock Track 1",
-                        "duration": "PT3M15S"
-                      }
-                    }
-                  ]
-                }
-              }
-            </script>
-          </head>
-          <body>
-          </body>
-        </html>
-      `;
-    } else {
-      return `
-        <html>
-          <head>
-            <script type="application/ld+json">
-              {
-                "@context": "http://schema.org",
-                "@type": "MusicGroup",
-                "name": "Mock Spotify Artist",
-                "description": "Scraped bio description from Spotify",
-                "image": "https://f4.bcbits.com/img/001234_10.jpg"
-              }
-            </script>
-          </head>
-          <body>
-            <a href="https://open.spotify.com/album/mock-album">Album Link 1</a>
-          </body>
-        </html>
-      `;
+  const trimmed = input.trim();
+  const uriMatch = trimmed.match(/^spotify:(artist|album):([a-zA-Z0-9]+)$/);
+  if (uriMatch) {
+    const [, type, id] = uriMatch;
+    if (expectedType && type !== expectedType) {
+      const err = new Error(`Expected Spotify ${expectedType} URI, got ${type}`);
+      err.statusCode = 400;
+      err.isRetryable = false;
+      throw err;
     }
+    return { type, id };
   }
 
-  const headers = {
-    "User-Agent": getRandomUserAgent(),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9",
-    "Cache-Control": "no-cache",
-  };
-
-  return fetchHtmlWithRetry(url, headers);
-}
-
-/**
- * Extract JSON-LD scripts from the fetched HTML
- */
-export function extractJsonLd(html) {
-  const $ = cheerio.load(html);
-  const jsonLdData = [];
-  
-  $('script[type="application/ld+json"]').each((_, elem) => {
-    try {
-      const text = $(elem).text().trim();
-      if (text) {
-        jsonLdData.push(JSON.parse(text));
-      }
-    } catch (err) {
-      // Skip malformed JSON
+  try {
+    const parsed = new URL(trimmed);
+    if (!parsed.hostname.endsWith("spotify.com")) {
+      throw new Error("Not a Spotify domain");
     }
-  });
 
-  return jsonLdData;
+    const urlMatch = parsed.pathname.match(
+      /^\/(?:intl-[a-z-]+\/)?(artist|album)\/([a-zA-Z0-9]+)/
+    );
+    if (!urlMatch) {
+      throw new Error("Unsupported Spotify path");
+    }
+
+    const [, type, id] = urlMatch;
+    if (expectedType && type !== expectedType) {
+      const err = new Error(`Expected Spotify ${expectedType} URL, got ${type}`);
+      err.statusCode = 400;
+      err.isRetryable = false;
+      throw err;
+    }
+
+    return { type, id };
+  } catch (err) {
+    if (err.statusCode === 400) throw err;
+    const validationErr = new Error(`Invalid Spotify URL or URI: ${input}`);
+    validationErr.statusCode = 400;
+    validationErr.isRetryable = false;
+    throw validationErr;
+  }
 }
 
 /**
- * Parses artist page HTML to get metadata and discover album links
+ * Fetches all paginated items from a Spotify Web API collection endpoint.
+ */
+async function spotifyGetAllPages(path, params = {}) {
+  const items = [];
+  let nextUrl = null;
+  let firstPage = true;
+
+  while (firstPage || nextUrl) {
+    const page = firstPage
+      ? await spotifyGet(path, { limit: 50, ...params })
+      : await spotifyGet(nextUrl);
+
+    firstPage = false;
+    if (Array.isArray(page?.items)) {
+      items.push(...page.items);
+    }
+    nextUrl = page?.next || null;
+  }
+
+  return items;
+}
+
+/**
+ * Fetches Spotify artist metadata and all paginated album/single URLs.
  */
 export async function scrapeArtistPage(artistUrl) {
-  const html = await fetchHtml(artistUrl);
-  const jsonLds = extractJsonLd(html);
-  
-  // Find MusicGroup data
-  const artistData = jsonLds.find(j => j["@type"] === "MusicGroup");
-  if (!artistData) {
-    throw new Error("Could not find artist metadata on Spotify page");
+  if (process.env.MOCK_MIGRATION === "true") {
+    return {
+      id: "mock-artist",
+      name: "Mock Spotify Artist",
+      bio: "",
+      genres: ["synthwave", "electronic"],
+      image: "https://f4.bcbits.com/img/001234_10.jpg",
+      albumUrls: ["https://open.spotify.com/album/mock-album"],
+    };
   }
 
-  // Parse links matching /album/ pattern
-  const $ = cheerio.load(html);
+  const { id } = parseSpotifyResource(artistUrl, "artist");
+
+  const [artist, releases] = await Promise.all([
+    spotifyGet(`/artists/${id}`),
+    spotifyGetAllPages(`/artists/${id}/albums`, {
+      include_groups: "album,single",
+    }),
+  ]);
+
   const albumUrls = new Set();
-
-  const extractUrls = (pageHtml) => {
-    const $ = cheerio.load(pageHtml);
-    $("a").each((_, elem) => {
-      const href = $(elem).attr("href");
-      if (href && href.includes("/album/")) {
-        if (href.startsWith("http")) {
-          albumUrls.add(href);
-        } else {
-          albumUrls.add(`https://open.spotify.com${href}`);
-        }
-      }
-    });
-  };
-
-  // 1. Extract from main page
-  extractUrls(html);
-
-  // 2. Fetch and extract from discography page
-  const artistIdMatch = artistUrl.match(/artist\/([a-zA-Z0-9]+)/);
-  if (artistIdMatch) {
-    const artistId = artistIdMatch[1];
-    const discoUrl = `https://open.spotify.com/artist/${artistId}/discography/album`;
-    try {
-      console.log(`[SpotifyScraper] Fetching discography page: ${discoUrl}`);
-      const discoHtml = await fetchHtml(discoUrl);
-      extractUrls(discoHtml);
-    } catch (err) {
-      console.warn(`[SpotifyScraper] Failed to fetch discography page: ${err.message}`);
-    }
+  for (const release of releases) {
+    if (!release?.id) continue;
+    const url =
+      release.external_urls?.spotify ||
+      `https://open.spotify.com/album/${release.id}`;
+    albumUrls.add(url);
   }
 
   return {
-    name: artistData.name,
-    bio: artistData.description || "",
-    image: artistData.image || "",
+    id: artist.id,
+    name: artist.name,
+    bio: "",
+    genres: artist.genres || [],
+    image: artist.images?.[0]?.url || "",
     albumUrls: Array.from(albumUrls),
   };
 }
 
 /**
- * Parses album page HTML to extract full tracklist and release info
+ * Fetches Spotify album metadata and its complete paginated tracklist.
  */
 export async function scrapeAlbumPage(albumUrl) {
-  const html = await fetchHtml(albumUrl);
-  const jsonLds = extractJsonLd(html);
-  
-  // Find MusicAlbum data
-  const albumData = jsonLds.find(j => j["@type"] === "MusicAlbum");
-  if (!albumData) {
-    throw new Error(`Could not find album metadata on Spotify page: ${albumUrl}`);
+  if (process.env.MOCK_MIGRATION === "true") {
+    return {
+      id: "mock-album",
+      title: "Mock Spotify Album",
+      releaseDate: "2026-08-01",
+      releaseDatePrecision: "day",
+      genres: ["pop", "dance"],
+      coverImage: "https://f4.bcbits.com/img/a1234_10.jpg",
+      label: "Mock Label",
+      albumType: "album",
+      tracks: [
+        {
+          title: "Spotify Mock Track 1",
+          trackNumber: 1,
+          discNumber: 1,
+          durationMs: 195000,
+          duration: 195,
+          explicit: false,
+          isrc: null,
+        },
+      ],
+      sourceUrl: albumUrl,
+    };
   }
 
-  const tracks = [];
-  if (albumData.track && albumData.track.itemListElement) {
-    albumData.track.itemListElement.forEach(item => {
-      if (item.item && item.item["@type"] === "MusicRecording") {
-        tracks.push({
-          title: item.item.name,
-          trackNumber: item.position || 1,
-          duration: parseISO8601Duration(item.item.duration),
-        });
-      }
-    });
+  const { id } = parseSpotifyResource(albumUrl, "album");
+  const album = await spotifyGet(`/albums/${id}`);
+
+  const rawTracks = Array.isArray(album.tracks?.items)
+    ? [...album.tracks.items]
+    : [];
+
+  let nextTracksUrl = album.tracks?.next || null;
+  while (nextTracksUrl) {
+    const page = await spotifyGet(nextTracksUrl);
+    if (Array.isArray(page?.items)) {
+      rawTracks.push(...page.items);
+    }
+    nextTracksUrl = page?.next || null;
   }
+
+  const tracks = rawTracks
+    .filter(Boolean)
+    .map((track) => ({
+      title: track.name,
+      trackNumber: track.track_number || 1,
+      discNumber: track.disc_number || 1,
+      durationMs: track.duration_ms || 0,
+      duration: Math.round((track.duration_ms || 0) / 1000),
+      explicit: Boolean(track.explicit),
+      isrc: track.external_ids?.isrc || null,
+    }));
 
   return {
-    title: albumData.name,
-    releaseDate: albumData.datePublished ? new Date(albumData.datePublished) : new Date(),
-    genres: albumData.genre || [],
-    coverImage: albumData.image || "",
+    id: album.id,
+    title: album.name,
+    releaseDate: album.release_date || null,
+    releaseDatePrecision: album.release_date_precision || null,
+    genres: album.genres || [],
+    coverImage: album.images?.[0]?.url || "",
+    label: album.label || "",
+    albumType: album.album_type || "album",
     tracks,
-    sourceUrl: albumUrl,
+    sourceUrl: album.external_urls?.spotify || albumUrl,
   };
-}
-
-/**
- * Helper to convert ISO 8601 duration (e.g. "PT3M15S") into seconds.
- */
-function parseISO8601Duration(durationStr) {
-  if (!durationStr) return 0;
-  const match = durationStr.match(/PT(?:(\d+)M)?(?:(\d+)S)?/);
-  if (!match) return 0;
-  const minutes = parseInt(match[1] || 0, 10);
-  const seconds = parseInt(match[2] || 0, 10);
-  return minutes * 60 + seconds;
 }

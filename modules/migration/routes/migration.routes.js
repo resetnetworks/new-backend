@@ -1,6 +1,7 @@
 import express from "express";
 import {
   postBandcampMigration,
+  postSpotifyMigration,
   getMigrationStatus,
   getMigrationAlbums,
   getMigrationTracks,
@@ -14,6 +15,7 @@ import {
 } from "../controllers/migration.controller.js";
 import {
   createBandcampMigrationValidator,
+  createSpotifyMigrationValidator,
   migrationIdValidator,
 } from "../validators/migration.validator.js";
 import validateRequest from "../../../middleware/validate.js";
@@ -31,6 +33,13 @@ router.post(
   createBandcampMigrationValidator,
   validateRequest,
   postBandcampMigration
+);
+
+router.post(
+  "/spotify",
+  createSpotifyMigrationValidator,
+  validateRequest,
+  postSpotifyMigration
 );
 
 // --- Draft Staging Area (Static & specific routes must be defined first) ---

@@ -10,7 +10,7 @@ const transactionSchema = new mongoose.Schema(
 
     itemType: {
       type: String,
-      enum: ["song", "album", "artist-subscription"],
+      enum: ["song", "album", "artist-subscription", "wallet-recharge"],
       required: true,
     },
 
@@ -26,8 +26,19 @@ const transactionSchema = new mongoose.Schema(
 
     gateway: {
       type: String,
-      enum: ["stripe", "razorpay", "paypal"],
+      enum: ["stripe", "razorpay", "paypal", "wallet"],
       required: true,
+    },
+
+    paymentSource: {
+      type: String,
+      enum: ["gateway", "wallet", "direct_gateway"],
+      default: "gateway",
+    },
+
+    walletLedgerId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "WalletLedger",
     },
 
     amount: { type: Number, required: true },
@@ -96,6 +107,8 @@ const transactionSchema = new mongoose.Schema(
 
     paymentIntentId: String,      // Stripe
     razorpayOrderId: String,      // Razorpay
+    paymentId: String,            // Razorpay payment ID (pay_xxx)
+    razorpayInvoiceId: String,    // Razorpay invoice ID (inv_xxx)
     stripeSubscriptionId: String, // Stripe recurring
     paypalOrderId: String,
 
@@ -157,6 +170,8 @@ transactionSchema.index({ itemType: 1, itemId: 1 });
 // 🔹 Webhook idempotency & fast gateway lookups
 transactionSchema.index({ paymentIntentId: 1 }, { sparse: true });
 transactionSchema.index({ razorpayOrderId: 1 }, { sparse: true });
+transactionSchema.index({ paymentId: 1 }, { sparse: true });
+transactionSchema.index({ razorpayInvoiceId: 1 }, { sparse: true });
 transactionSchema.index({ paypalOrderId: 1 }, { sparse: true });
 transactionSchema.index({ stripeSubscriptionId: 1 }, { sparse: true });
 
@@ -169,7 +184,6 @@ transactionSchema.index({ invoiceNumber: 1 }, { sparse: true });
 transactionSchema.index({ stripeSessionId: 1 }, { sparse: true });
 transactionSchema.index({ stripeInvoiceId: 1 }, { sparse: true });
 
-export const Transaction = mongoose.model(
-  "Transaction",
-  transactionSchema
-);
+export const Transaction =
+  mongoose.models.Transaction ||
+  mongoose.model("Transaction", transactionSchema);

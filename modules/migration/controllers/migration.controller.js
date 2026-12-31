@@ -7,9 +7,20 @@ import MigrationJob from "../models/migrationJob.model.js";
 import MigrationAlbum from "../models/migrationAlbum.model.js";
 import MigrationTrack from "../models/migrationTrack.model.js";
 
-export const postBandcampMigration = async (req, res) => {
+function resolveMigrationSource(url) {
+  if (
+    typeof url === "string" &&
+    (url.includes("spotify.com") || url.trim().startsWith("spotify:"))
+  ) {
+    return "spotify";
+  }
+  return "bandcamp";
+}
+
+async function handleCreateMigration(req, res, forcedSource = null) {
   const { url } = req.body;
-  const workspaceId = req.user?.workspaceId || req.headers["x-workspace-id"] || req.body.workspaceId;
+  const workspaceId =
+    req.user?.workspaceId || req.headers["x-workspace-id"] || req.body.workspaceId;
 
   if (!workspaceId) {
     return res.status(StatusCodes.BAD_REQUEST).json({
@@ -19,7 +30,8 @@ export const postBandcampMigration = async (req, res) => {
   }
 
   try {
-    const job = await migrationService.createMigration(workspaceId, url, "bandcamp");
+    const source = forcedSource || resolveMigrationSource(url);
+    const job = await migrationService.createMigration(workspaceId, url, source);
     return res.status(StatusCodes.CREATED).json({
       success: true,
       message: "Migration job created successfully",
@@ -31,7 +43,13 @@ export const postBandcampMigration = async (req, res) => {
       message: err.message,
     });
   }
-};
+}
+
+export const postBandcampMigration = (req, res) =>
+  handleCreateMigration(req, res);
+
+export const postSpotifyMigration = (req, res) =>
+  handleCreateMigration(req, res, "spotify");
 
 export const getMigrationStatus = async (req, res) => {
   const { id } = req.params;
@@ -165,11 +183,18 @@ export const getDraftAlbumDetails = async (req, res) => {
     }
 
     const tracks = await migrationTrackRepository.findByAlbumId(id);
+    const missingAudioTracksCount = tracks.filter(
+      (t) => !t.audioKey || t.audioStatus === "MISSING"
+    ).length;
+
     return res.status(StatusCodes.OK).json({
       success: true,
       data: {
         album,
         tracks,
+        source: job.source,
+        missingAudioTracksCount,
+        readyToPublish: tracks.length > 0 && missingAudioTracksCount === 0,
       },
     });
   } catch (err) {
@@ -257,8 +282,13 @@ export const patchDraftTrack = async (req, res) => {
     }
 
     const updateData = { ...req.body };
-    if (updateData.audioKey) {
-      updateData.audioStatus = "READY";
+    if (Object.prototype.hasOwnProperty.call(updateData, "audioKey")) {
+      if (updateData.audioKey) {
+        updateData.audioStatus = "READY";
+      } else {
+        updateData.audioKey = null;
+        updateData.audioStatus = "MISSING";
+      }
     }
 
     const updatedTrack = await migrationTrackRepository.update(id, updateData);
@@ -322,6 +352,7 @@ export const publishDraftAlbum = async (req, res) => {
 
 export const migrationController = {
   postBandcampMigration,
+  postSpotifyMigration,
   getMigrationStatus,
   getMigrationAlbums,
   getMigrationTracks,

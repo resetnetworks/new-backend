@@ -39,10 +39,10 @@ export const getUserPurchases = async (req, res) => {
 export const getUserSubscriptions = async (req, res) => {
   const userId = req.user._id;
 
-  // 1. Fetch active subscriptions
+  // 1. Fetch active and trialing subscriptions
   const subscriptions = await Subscription.find({
     userId,
-    status: "active",
+    status: { $in: ["active", "trialing"] },
     validUntil: { $gt: new Date() },
   }).lean();
 
@@ -91,7 +91,7 @@ export const cancelArtistSubscription = async (req, res) => {
   const subscription = await Subscription.findOne({
     userId,
     artistId,
-    status: "active",
+    status: { $in: ["active", "trialing"] },
     validUntil: { $gt: new Date() },
   });
 

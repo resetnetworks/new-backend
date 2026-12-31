@@ -16,9 +16,76 @@ import { paypalClient } from "../utils/paypalClient.js";
 import { PAYPAL_API } from "../utils/getPaypalAccessToken.js";
 import { getSubscriptionAmount } from "../utils/getSubscriptionAmount.js";
 import { randomUUID } from "crypto";
-import { analyticsService } from "../modules/analytics/application/analytics.service.js";
+import { eventDispatcher, EVENT_TYPES, analyticsService } from "../modules/analytics/index.js";
+
+async function dispatchGatewayTrialAnalytics({
+  funnelId,
+  userId,
+  artistId,
+  subscriptionId,
+  transactionId,
+  externalSubscriptionId,
+  gateway,
+  cycle,
+  currency,
+  validUntil,
+}) {
+  try {
+    await eventDispatcher.publish({
+      eventName: EVENT_TYPES.SUBSCRIPTION_STARTED,
+      userId,
+      artistId,
+      ...(funnelId ? { funnelId } : {}),
+      properties: {
+        transactionId: transactionId || subscriptionId,
+        externalSubscriptionId,
+        gateway,
+        cycle,
+        amount: 0,
+        isTrial: true,
+      },
+    });
+
+    if (funnelId) {
+      await analyticsService.completePaymentFunnel({
+        funnelId,
+        gatewaySessionId: externalSubscriptionId,
+        userId,
+        artistId,
+        planId: cycle,
+        transactionId: transactionId || subscriptionId,
+        amount: 0,
+        currency,
+        gateway,
+        metadata: {
+          externalSubscriptionId,
+          cycle,
+          isTrial: true,
+        },
+      });
+    }
+
+    await analyticsService.recordSubscriptionActivated({
+      funnelId,
+      subscriptionId: subscriptionId || transactionId || externalSubscriptionId,
+      externalSubscriptionId,
+      userId,
+      artistId,
+      cycle,
+      validUntil,
+    });
+  } catch (err) {
+    console.warn("Non-fatal gateway trial analytics warning:", err.message);
+  }
+}
 
 const PLATFORM_FEE_PERCENT = 0.15;
+export const DEFAULT_TRIAL_DAYS = (() => {
+  const raw = process.env.DEFAULT_TRIAL_PERIOD_DAYS;
+  if (raw === undefined || raw === "") return 14;
+  const parsed = parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 14;
+})();
 export const DEFAULT_TRIAL_DAYS = parseInt(process.env.DEFAULT_TRIAL_PERIOD_DAYS, 10) || 14;
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
@@ -378,7 +445,7 @@ export const createRazorpaySubscription = async (req, res) => {
     const artistShare = amount - platformFee;
 
     if (isTrial) {
-      await Subscription.findOneAndUpdate(
+      const trialSub = await Subscription.findOneAndUpdate(
         { userId: user._id, artistId },
         {
           userId: user._id,
@@ -398,7 +465,7 @@ export const createRazorpaySubscription = async (req, res) => {
         { upsert: true, new: true, setDefaultsOnInsert: true }
       );
 
-      await Transaction.create({
+      const trialTransaction = await Transaction.create({
         userId: user._id,
         itemType: "artist-subscription",
         itemId: artistId,
@@ -414,7 +481,21 @@ export const createRazorpaySubscription = async (req, res) => {
           razorpaySubscriptionId: subscription.id,
           cycle,
           isTrial: true,
+          funnelId,
         },
+      });
+
+      await dispatchGatewayTrialAnalytics({
+        funnelId,
+        userId: user._id,
+        artistId,
+        subscriptionId: trialSub?._id,
+        transactionId: trialTransaction?._id,
+        externalSubscriptionId: subscription.id,
+        gateway: "razorpay",
+        cycle,
+        currency: "INR",
+        validUntil: trialEndsAt,
       });
 
       return res.status(201).json({
@@ -562,7 +643,7 @@ export const createPaypalSubscription = async (req, res) => {
   const artistShare = amount - platformFee;
 
   if (isTrial) {
-    await Subscription.findOneAndUpdate(
+    const trialSub = await Subscription.findOneAndUpdate(
       { userId: user._id, artistId },
       {
         userId: user._id,
@@ -582,7 +663,7 @@ export const createPaypalSubscription = async (req, res) => {
       { upsert: true, new: true, setDefaultsOnInsert: true }
     );
 
-    await Transaction.create({
+    const trialTransaction = await Transaction.create({
       userId: user._id,
       itemType: "artist-subscription",
       itemId: artistId,
@@ -599,7 +680,21 @@ export const createPaypalSubscription = async (req, res) => {
         cycle,
         paypalPlanId: paypalPlan.paypalPlanId,
         isTrial: true,
+        funnelId,
       },
+    });
+
+    await dispatchGatewayTrialAnalytics({
+      funnelId,
+      userId: user._id,
+      artistId,
+      subscriptionId: trialSub?._id,
+      transactionId: trialTransaction?._id,
+      externalSubscriptionId: subscription.id,
+      gateway: "paypal",
+      cycle,
+      currency,
+      validUntil: trialEndsAt,
     });
 
     return res.json({
@@ -713,11 +808,11 @@ export const cancelArtistSubscription = async (req, res) => {
     const { artistId } = req.params;
     const user = req.user;
 
-    // ✅ Find active subscription
+    // ✅ Find active or trialing subscription
     const subscription = await Subscription.findOne({
       userId: user._id,
       artistId,
-      status: "active",
+      status: { $in: ["active", "trialing"] },
     });
 
     if (!subscription) {
@@ -772,6 +867,11 @@ export const cancelArtistSubscription = async (req, res) => {
         }
       );
       gatewayResponse = stripeSub;
+    }
+
+    else if (subscription.gateway === "wallet") {
+      // Wallet subscription is managed on-platform; no external gateway API call needed
+      gatewayResponse = { cancelled: true, platformManaged: true };
     }
 
     else {

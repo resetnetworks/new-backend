@@ -3,8 +3,10 @@ import express from "express";
 import rateLimit from "express-rate-limit";
 import { authenticateUser } from "../../../middleware/authenticate.js";
 import { authorizeRoles } from "../../../middleware/authorize.js";
+import { injectWorkspaceContext } from "../../../middleware/injectWorkspaceContext.js";
 import {
   analyticsController,
+  requireAuthenticatedUser,
   trackClientEvent,
   getFunnelAnalytics,
   getFunnelJourney,
@@ -35,30 +37,55 @@ router.post("/events", analyticsLimiter, authenticateUser, analyticsController.i
 /**
  * @route   GET /api/v1/analytics/funnel/:artistId
  * @desc    Funnel analytics & conversion drop-off metrics for an artist or platform
- * @access  Private
+ * @access  Private (artist own profile, or admin)
  */
-router.get("/funnel/:artistId", authenticateUser, getFunnelAnalytics);
+router.get(
+  "/funnel/:artistId",
+  authenticateUser,
+  requireAuthenticatedUser,
+  injectWorkspaceContext("viewAnalytics"),
+  authorizeRoles("artist", "admin"),
+  getFunnelAnalytics
+);
 
 /**
  * @route   GET /api/v1/analytics/journey/:funnelId
  * @desc    Inspect end-to-end event journey for a specific checkout funnelId
- * @access  Private
+ * @access  Private (admin)
  */
-router.get("/journey/:funnelId", authenticateUser, getFunnelJourney);
+router.get(
+  "/journey/:funnelId",
+  authenticateUser,
+  requireAuthenticatedUser,
+  authorizeRoles("admin"),
+  getFunnelJourney
+);
 
 /**
  * @route   GET /api/v1/analytics/songs/:songId/stats
  * @desc    Get historical daily statistics for a song
- * @access  Private
+ * @access  Private (artist own song, or admin)
  */
-router.get("/songs/:songId/stats", authenticateUser, analyticsController.getSongStats);
+router.get(
+  "/songs/:songId/stats",
+  authenticateUser,
+  requireAuthenticatedUser,
+  authorizeRoles("artist", "admin"),
+  analyticsController.getSongStats
+);
 
 /**
  * @route   GET /api/v1/analytics/artists/:artistId/stats
  * @desc    Get historical daily statistics for an artist
- * @access  Private
+ * @access  Private (artist own profile, or admin)
  */
-router.get("/artists/:artistId/stats", authenticateUser, analyticsController.getArtistStats);
+router.get(
+  "/artists/:artistId/stats",
+  authenticateUser,
+  requireAuthenticatedUser,
+  authorizeRoles("artist", "admin"),
+  analyticsController.getArtistStats
+);
 
 /* ==========================================================================
    ARTIST DASHBOARD ENDPOINTS (Artist & Admin personas)

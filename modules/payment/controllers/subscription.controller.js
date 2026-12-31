@@ -57,7 +57,19 @@ export const createSubscriptionCheckout = async (req, res) => {
       });
     }
 
-    const trialDays = parseInt(process.env.DEFAULT_TRIAL_PERIOD_DAYS, 10) || 1;
+    const rawTrialDays = process.env.DEFAULT_TRIAL_PERIOD_DAYS;
+    const parsedTrialDays =
+      rawTrialDays !== undefined && rawTrialDays !== ""
+        ? parseInt(rawTrialDays, 10)
+        : 14;
+    const trialDays =
+      Number.isFinite(parsedTrialDays) && parsedTrialDays >= 0
+        ? parsedTrialDays
+        : 14;
+
+    if (trialDays === 0) {
+      isTrial = false;
+    }
 
     const artist = await Artist.findById(artistId);
 

@@ -9,5 +9,12 @@ const defaultOptions = {
   },
 };
 
-export const emailQueue = new Queue("emailQueue", defaultOptions);
-export const notificationQueue = new Queue("notificationQueue", defaultOptions);
+export const emailQueue =
+  process.env.NODE_ENV === "test"
+    ? { add: async () => {}, close: async () => {} }
+    : new Queue("emailQueue", defaultOptions);
+
+export const notificationQueue =
+  process.env.NODE_ENV === "test"
+    ? { add: async () => {}, close: async () => {} }
+    : new Queue("notificationQueue", defaultOptions);

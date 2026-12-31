@@ -1,10 +1,12 @@
-import Stripe from "stripe";
 import crypto from "crypto";
 import { Transaction } from "../models/Transaction.js";
 import { Subscription } from "../models/Subscription.js";
 import {markTransactionPaid, updateUserAfterPurchase,} from "../services/paymentService.js";
 import { WebhookEventLog } from "../models/WebhookEventLog.js";
-import Razorpay from "razorpay";
+import { razorpay } from "../utils/razorpay.js";
+import { stripe } from "../utils/stripe.js";
+import { EXCHANGE_RATES } from "../utils/priceInUSD.js";
+import { redisConnection } from "../queue/connection.js";
 import { log } from "console";
 import { User } from "../models/User.js";
 import { sendInvoiceEmail } from "../utils/email.js";
@@ -24,15 +26,9 @@ import {
   sendArtistSubscriptionSuccessNotification,
 } from "../modules/notification-service/notification.service.js";
 import { eventDispatcher, EVENT_TYPES, analyticsService } from "../modules/analytics/index.js";
+import { walletFundingService } from "../modules/wallet/services/walletFunding.service.js";
 
-const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID,
-  key_secret: process.env.RAZORPAY_KEY_SECRET,
-});
-
-
-
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+const PLATFORM_FEE_PERCENT = 0.15;
 
 export const stripeWebhook = async (req, res) => {
   console.log("📡 Stripe webhook called");
@@ -82,6 +78,16 @@ await WebhookEventLog.create({
 
         if (!transactionId) {
           console.warn("⚠️ Missing transactionId in metadata. Skipping.");
+          break;
+        }
+
+        if (metadata.itemType === "wallet-recharge") {
+          await walletFundingService.completeWalletFunding({
+            transactionId,
+            paymentId: data.id,
+            gateway: "stripe",
+          });
+          console.log("✅ Wallet recharge processed via Stripe:", data.id);
           break;
         }
 
@@ -171,12 +177,301 @@ await WebhookEventLog.create({
 
 
 // ---------------------------
-// ✅ RAZORPAY WEBHOOK HANDLER
+// ✅ RAZORPAY WEBHOOK HELPERS & HANDLER
 // ---------------------------
 
+async function acquireRazorpayPaymentLock(paymentId, ttlSeconds = 60) {
+  if (!paymentId || process.env.NODE_ENV === "test") return true;
+  try {
+    if (redisConnection?.status === "ready" && typeof redisConnection.set === "function") {
+      const result = await redisConnection.set(`lock:rzp_payment_${paymentId}`, "1", "EX", ttlSeconds, "NX");
+      return result === "OK";
+    }
+  } catch (err) {
+    // Allow fallback to DB idempotency checks if Redis fails
+  }
+  return true;
+}
 
+async function releaseRazorpayPaymentLock(paymentId) {
+  if (!paymentId || process.env.NODE_ENV === "test") return;
+  try {
+    if (redisConnection?.status === "ready" && typeof redisConnection.del === "function") {
+      await redisConnection.del(`lock:rzp_payment_${paymentId}`);
+    }
+  } catch (err) {
+    // Non-fatal lock cleanup failure
+  }
+}
 
+async function dispatchRazorpaySubscriptionSideEffects({
+  transaction,
+  subscriptionId,
+  isRenewal,
+  amount,
+}) {
+  try {
+    const userEmail = await getUserEmailById(transaction.userId);
+    await EmailService.sendSubscriptionInvoice({
+      userId: transaction.userId,
+      userEmail,
+      transactionId: transaction._id,
+    });
+    console.log("📧 Subscription invoice queued for email:", userEmail);
+  } catch (emailErr) {
+    console.error("⚠️ Failed to dispatch subscription invoice email:", emailErr.message);
+  }
 
+  try {
+    await sendArtistSubscriptionSuccessNotification({
+      userId: transaction.userId,
+      artistId: transaction.artistId,
+      itemId: transaction.itemId,
+      itemType: transaction.itemType,
+    });
+
+    if (!isRenewal) {
+      await sendNewArtistSubscriberNotification({
+        artistId: transaction.artistId,
+        subscriberId: transaction.userId,
+        itemId: transaction.itemId,
+      });
+    }
+  } catch (notifyErr) {
+    console.warn("⚠️ Failed to dispatch subscription notification:", notifyErr.message);
+  }
+
+  try {
+    eventDispatcher.publish({
+      eventName: isRenewal ? EVENT_TYPES.SUBSCRIPTION_RENEWED : EVENT_TYPES.SUBSCRIPTION_STARTED,
+      userId: transaction.userId,
+      artistId: transaction.artistId,
+      properties: {
+        transactionId: transaction._id,
+        externalSubscriptionId: subscriptionId,
+        gateway: "razorpay",
+        cycle: transaction.metadata?.cycle,
+        ...(amount !== undefined ? { amount } : {}),
+      },
+    });
+
+    if (!isRenewal && transaction.metadata?.funnelId) {
+      await analyticsService.completePaymentFunnel({
+        funnelId: transaction.metadata.funnelId,
+        gatewaySessionId: subscriptionId,
+        userId: transaction.userId,
+        artistId: transaction.artistId,
+        planId: transaction.metadata?.cycle,
+        transactionId: transaction._id,
+        amount: transaction.amount,
+        currency: transaction.currency || "INR",
+        gateway: "razorpay",
+      });
+
+      await analyticsService.recordSubscriptionActivated({
+        funnelId: transaction.metadata.funnelId,
+        subscriptionId: transaction._id,
+        externalSubscriptionId: subscriptionId,
+        userId: transaction.userId,
+        artistId: transaction.artistId,
+        cycle: transaction.metadata?.cycle,
+      });
+    }
+  } catch (analyticsErr) {
+    console.error("⚠️ Failed to dispatch subscription analytics:", analyticsErr.message);
+  }
+}
+
+export async function handleRazorpaySubscriptionRenewal({
+  subscriptionId,
+  paymentId,
+  razorpayOrderId = null,
+  invoiceId = null,
+  amountPaidInPaise,
+  currency = "INR",
+  existingPendingTxn = null,
+}) {
+  const subscription = await Subscription.findOne({
+    externalSubscriptionId: subscriptionId,
+  });
+
+  if (!subscription) {
+    console.error("❌ Subscription not found in DB for Razorpay renewal:", subscriptionId);
+    return null;
+  }
+
+  const amount = Math.round(((Number(amountPaidInPaise) / 100) + Number.EPSILON) * 100) / 100;
+  if (!amount || amount <= 0) {
+    console.warn("⚠️ Skipping zero-amount Razorpay renewal event:", { subscriptionId, paymentId });
+    return null;
+  }
+
+  const normalizedCurrency = (currency || "INR").toUpperCase();
+  const platformFee = Math.round((amount * PLATFORM_FEE_PERCENT + Number.EPSILON) * 100) / 100;
+  const artistShare = Math.round((amount - platformFee + Number.EPSILON) * 100) / 100;
+  const rate = EXCHANGE_RATES[normalizedCurrency] || EXCHANGE_RATES.INR;
+  const amountUSD = Number((artistShare * rate).toFixed(2));
+
+  const renewalTxn =
+    existingPendingTxn ||
+    (await Transaction.create({
+      userId: subscription.userId,
+      artistId: subscription.artistId,
+      itemId: subscription.artistId,
+      itemType: "artist-subscription",
+      amount,
+      currency: normalizedCurrency,
+      gateway: "razorpay",
+      paymentSource: "gateway",
+      status: "pending",
+      platformFee,
+      artistShare,
+      amountUSD,
+      exchangeRate: rate,
+      exchangeRateSource: "static",
+      exchangeRateAt: new Date(),
+      paymentId,
+      ...(razorpayOrderId ? { razorpayOrderId } : {}),
+      ...(invoiceId ? { razorpayInvoiceId: invoiceId } : {}),
+      metadata: {
+        razorpaySubscriptionId: subscriptionId,
+        razorpayPaymentId: paymentId,
+        ...(invoiceId ? { razorpayInvoiceId: invoiceId } : {}),
+        cycle: subscription.cycle,
+        isRenewal: true,
+      },
+    }));
+
+  const paidTxn = await markTransactionPaid({
+    gateway: "razorpay",
+    transactionId: renewalTxn._id,
+    paymentId,
+    subscriptionId,
+    razorpayOrderId,
+  });
+
+  if (!paidTxn) {
+    console.error("❌ Failed to mark Razorpay renewal transaction as paid:", renewalTxn._id);
+    return null;
+  }
+
+  await updateUserAfterPurchase(paidTxn, subscriptionId);
+  console.log("🔁 Razorpay subscription renewed & artist credited:", subscriptionId, paidTxn._id);
+
+  await dispatchRazorpaySubscriptionSideEffects({
+    transaction: paidTxn,
+    subscriptionId,
+    isRenewal: true,
+    amount,
+  });
+
+  return paidTxn;
+}
+
+export async function processRazorpaySubscriptionPayment({
+  subscriptionId,
+  paymentId,
+  razorpayOrderId = null,
+  invoiceId = null,
+  amountPaidInPaise = 0,
+  currency = "INR",
+}) {
+  const lockAcquired = await acquireRazorpayPaymentLock(paymentId);
+  if (!lockAcquired) {
+    console.log("🔁 Concurrent Razorpay webhook detected for payment, skipping:", paymentId);
+    return { transaction: null, alreadyProcessed: true, concurrentSkip: true };
+  }
+
+  try {
+    // 1. Idempotency check by unique paymentId or invoiceId
+    const orConditions = [];
+    if (paymentId) {
+      orConditions.push({ paymentId }, { "metadata.razorpayPaymentId": paymentId });
+    }
+    if (invoiceId) {
+      orConditions.push({ razorpayInvoiceId: invoiceId }, { "metadata.razorpayInvoiceId": invoiceId });
+    }
+
+    const existingByPayment =
+      orConditions.length > 0 ? await Transaction.findOne({ $or: orConditions }) : null;
+
+    if (existingByPayment && existingByPayment.status === "paid") {
+      console.log("🔁 Razorpay subscription payment already processed:", paymentId);
+      return {
+        transaction: existingByPayment,
+        isRenewal: Boolean(existingByPayment.metadata?.isRenewal),
+        alreadyProcessed: true,
+      };
+    }
+
+    if (existingByPayment && existingByPayment.status === "pending" && existingByPayment.metadata?.isRenewal) {
+      const paidTxn = await handleRazorpaySubscriptionRenewal({
+        subscriptionId,
+        paymentId,
+        razorpayOrderId,
+        invoiceId,
+        amountPaidInPaise,
+        currency,
+        existingPendingTxn: existingByPayment,
+      });
+      return { transaction: paidTxn, isRenewal: true, alreadyProcessed: false };
+    }
+
+    // 2. Check for an initial checkout pending transaction
+    const pendingInitialTxn = await Transaction.findOne({
+      "metadata.razorpaySubscriptionId": subscriptionId,
+      status: "pending",
+    });
+
+    if (pendingInitialTxn) {
+      if (paymentId) pendingInitialTxn.paymentId = paymentId;
+      if (razorpayOrderId) pendingInitialTxn.razorpayOrderId = razorpayOrderId;
+      if (invoiceId) pendingInitialTxn.razorpayInvoiceId = invoiceId;
+      pendingInitialTxn.metadata = {
+        ...(pendingInitialTxn.metadata || {}),
+        ...(paymentId ? { razorpayPaymentId: paymentId } : {}),
+        ...(invoiceId ? { razorpayInvoiceId: invoiceId } : {}),
+      };
+      await pendingInitialTxn.save();
+
+      const transaction = await markTransactionPaid({
+        gateway: "razorpay",
+        transactionId: pendingInitialTxn._id,
+        paymentId,
+        subscriptionId,
+        razorpayOrderId,
+      });
+
+      if (transaction) {
+        await updateUserAfterPurchase(transaction, subscriptionId);
+        console.log("✅ Subscription payment processed:", subscriptionId);
+
+        await dispatchRazorpaySubscriptionSideEffects({
+          transaction,
+          subscriptionId,
+          isRenewal: false,
+          amount: transaction.amount,
+        });
+      }
+
+      return { transaction, isRenewal: false, alreadyProcessed: false };
+    }
+
+    // 3. No pending initial transaction -> recurring renewal or trial conversion
+    const paidTxn = await handleRazorpaySubscriptionRenewal({
+      subscriptionId,
+      paymentId,
+      razorpayOrderId,
+      invoiceId,
+      amountPaidInPaise,
+      currency,
+    });
+
+    return { transaction: paidTxn, isRenewal: true, alreadyProcessed: false };
+  } finally {
+    await releaseRazorpayPaymentLock(paymentId);
+  }
+}
 
 export const razorpayWebhook = async (req, res) => {
   try {
@@ -211,87 +506,22 @@ export const razorpayWebhook = async (req, res) => {
 
       const fullPayment = await razorpay.payments.fetch(paymentId);
       let subscriptionId = null;
+      const invoiceId = fullPayment.invoice_id || null;
 
-      if (fullPayment.invoice_id) {
-        const invoice = await razorpay.invoices.fetch(fullPayment.invoice_id);
+      if (invoiceId) {
+        const invoice = await razorpay.invoices.fetch(invoiceId);
         subscriptionId = invoice.subscription_id;
       }
 
       if (subscriptionId) {
-        // Subscription payment
-        const transaction = await markTransactionPaid({
-          gateway: "razorpay",
-          paymentId,
+        await processRazorpaySubscriptionPayment({
           subscriptionId,
+          paymentId,
           razorpayOrderId,
+          invoiceId,
+          amountPaidInPaise: fullPayment.amount ?? paymentEntity.amount,
+          currency: fullPayment.currency || paymentEntity.currency || "INR",
         });
-
-        if (transaction) {
-          await updateUserAfterPurchase(transaction, subscriptionId);
-          console.log("✅ Subscription payment processed:", subscriptionId);
-
-          // 📧 Send Subscription Invoice via EmailService Queue
-          // await processAndSendInvoice(transaction);
-          try {
-            const userEmail = await getUserEmailById(transaction.userId);
-            await EmailService.sendSubscriptionInvoice({
-              userId: transaction.userId,
-              userEmail,
-              transactionId: transaction._id,
-            });
-            console.log("📧 Subscription invoice queued for email:", userEmail);
-
-            await sendArtistSubscriptionSuccessNotification({
-              userId: transaction.userId,
-              artistId: transaction.artistId,
-              itemId: transaction.itemId,
-              itemType: transaction.itemType,
-            });
-
-            await sendNewArtistSubscriberNotification({
-              artistId: transaction.artistId,
-              subscriberId: transaction.userId,
-              itemId: transaction.itemId,
-            });
-
-            // Non-blocking dispatch to analytics pipeline
-            eventDispatcher.publish({
-              eventName: EVENT_TYPES.SUBSCRIPTION_STARTED,
-              userId: transaction.userId,
-              artistId: transaction.artistId,
-              properties: {
-                transactionId: transaction._id,
-                externalSubscriptionId: razorpaySubscriptionId,
-                gateway: "razorpay",
-              },
-            });
-
-            if (transaction.metadata?.funnelId) {
-              await analyticsService.completePaymentFunnel({
-                funnelId: transaction.metadata.funnelId,
-                gatewaySessionId: subscriptionId,
-                userId: transaction.userId,
-                artistId: transaction.artistId,
-                planId: transaction.metadata?.cycle,
-                transactionId: transaction._id,
-                amount: transaction.amount,
-                currency: transaction.currency || "INR",
-                gateway: "razorpay",
-              });
-
-              await analyticsService.recordSubscriptionActivated({
-                funnelId: transaction.metadata.funnelId,
-                subscriptionId: transaction._id,
-                externalSubscriptionId: subscriptionId,
-                userId: transaction.userId,
-                artistId: transaction.artistId,
-                cycle: transaction.metadata?.cycle,
-              });
-            }
-          } catch (emailErr) {
-            console.error("⚠️ Failed to dispatch subscription email/notification/analytics:", emailErr.message);
-          }
-        }
 
         return res.status(200).json({ status: "subscription payment processed" });
       }
@@ -299,6 +529,19 @@ export const razorpayWebhook = async (req, res) => {
       // One-time payment
       const { itemType: type, itemId, userId } = fullPayment.notes || {};
       if (type && itemId && userId) {
+        if (type === "wallet-recharge") {
+          const rechargeTxn = await Transaction.findOne({ razorpayOrderId });
+          if (rechargeTxn) {
+            await walletFundingService.completeWalletFunding({
+              transactionId: rechargeTxn._id,
+              paymentId,
+              gateway: "razorpay",
+            });
+            console.log("✅ Wallet recharge completed via Razorpay webhook:", paymentId);
+            return res.status(200).json({ status: "wallet recharge processed" });
+          }
+        }
+
         const transaction = await markTransactionPaid({
           gateway: "razorpay",
           paymentId,
@@ -378,6 +621,30 @@ export const razorpayWebhook = async (req, res) => {
 
     if (subscriptionEvents.includes(event)) {
       const subId = eventData.payload.subscription.entity.id;
+
+      // Process recurring / charged payment idempotently if included on subscription.charged
+      const chargedPayment = eventData.payload?.payment?.entity;
+      if (event === "subscription.charged" && chargedPayment?.id) {
+        let amountPaidInPaise = chargedPayment.amount;
+        let currency = chargedPayment.currency;
+        let invoiceId = chargedPayment.invoice_id || null;
+
+        if (amountPaidInPaise === undefined || amountPaidInPaise === null) {
+          const fullPayment = await razorpay.payments.fetch(chargedPayment.id);
+          amountPaidInPaise = fullPayment?.amount;
+          currency = fullPayment?.currency || currency;
+          invoiceId = invoiceId || fullPayment?.invoice_id || null;
+        }
+
+        await processRazorpaySubscriptionPayment({
+          subscriptionId: subId,
+          paymentId: chargedPayment.id,
+          razorpayOrderId: chargedPayment.order_id || null,
+          invoiceId,
+          amountPaidInPaise,
+          currency: currency || "INR",
+        });
+      }
 
       // Fetch latest subscription from Razorpay to get ground-truth status
       const subEntity = await razorpay.subscriptions.fetch(subId);

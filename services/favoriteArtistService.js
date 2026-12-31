@@ -1,17 +1,29 @@
 import { FavoriteArtist } from "../models/FavoriteArtist.js";
+import { Artist } from "../modules/artist/models/artist.model.js";
 import { eventDispatcher, EVENT_TYPES } from "../modules/analytics/index.js";
 
 export const addFavoriteArtistService = async ({ userId, artistId }) => {
-  // optional: validate artist exists
-
   const existing = await FavoriteArtist.findOne({ user: userId, artist: artistId });
-
   if (existing) return existing; // idempotent
 
-  const created = await FavoriteArtist.create({
-    user: userId,
-    artist: artistId,
-  });
+  let created;
+  try {
+    created = await FavoriteArtist.create({
+      user: userId,
+      artist: artistId,
+    });
+  } catch (err) {
+    // Handle concurrent duplicate follow attempts without double-counting
+    if (err?.code === 11000) {
+      return FavoriteArtist.findOne({ user: userId, artist: artistId });
+    }
+    throw err;
+  }
+
+  await Artist.updateOne(
+    { _id: artistId },
+    { $inc: { followerCount: 1 } }
+  );
 
   // Non-blocking dispatch to analytics pipeline
   eventDispatcher.publish({
@@ -30,6 +42,12 @@ export const removeFavoriteArtistService = async ({ userId, artistId }) => {
   });
 
   if (deleted) {
+    // Clamp followerCount at 0 even if historical follows predate this counter
+    await Artist.updateOne(
+      { _id: artistId, followerCount: { $gt: 0 } },
+      { $inc: { followerCount: -1 } }
+    );
+
     // Non-blocking dispatch to analytics pipeline
     eventDispatcher.publish({
       eventName: EVENT_TYPES.ARTIST_UNFOLLOWED,

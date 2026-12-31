@@ -36,10 +36,12 @@ const artistDailyStatsSchema = new mongoose.Schema(
     likes: {
       type: Number,
       default: 0,
+      min: 0,
     },
     followers: {
       type: Number,
       default: 0,
+      min: 0,
     },
     subscriptionsStarted: {
       type: Number,
